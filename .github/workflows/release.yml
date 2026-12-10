@@ -64,7 +64,7 @@ jobs:
             - DS: accepts `.sdat` files or `.nds` ROMs. 3DS: accepts `.cia`/`.3ds` ROMs or a loose `.bcsar`.
             - Decrypted 3DS images open with no setup; encrypted ones need a console boot ROM dump (`boot9.bin`) set in Settings (GUI) or `--boot9` (CLI).
             - For files holding several archives, pick several at once in the import dialog.
-            - Raw export: steady-state loop (2 passes) for looping sequences, native rests kept, full release envelopes; loop points in manifest.csv and embedded in the WAV as a smpl chunk.
+            - Raw export: loop cut once the sound repeats for looping sequences, native rests kept, full release envelopes; loop points in manifest.csv and embedded in the WAV as a smpl chunk.
             - manifest.csv has the same columns in every format (`index, name, kind, bank, entry_volume, duration_s, peak, loop_start_s, loop_end_s, status`).
             - NULL/dynamic bank slots resolved automatically per entry (--bank-map to override).
             - GUI: archive browser with filter and grouping, preview player (seek / pause / loop on the sound's own loop points), multi-select batch export with a live log.

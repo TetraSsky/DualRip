@@ -6,7 +6,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Signal
 from ..engine.ctr import LiveRenderer as CtrLiveRenderer
 from ..engine.dse.synth import LiveRenderer as DseLiveRenderer
-from ..engine.sdat.render import LiveRenderer
+from ..engine.lle import LleRenderer
 from ..formats.ctr import KIND_LABEL
 from ..formats.dse import KIND_LABEL as DSE_KIND_LABEL
 from ..export import (
@@ -20,10 +20,12 @@ from ..export import (
     rip_dse_folder,
     rip_sequences,
     rip_streams,
+    preview_variables,
+    sequence_renderer,
 )
 from . import audio
 
-DSE_RATE = 32728  # DSE native mixing rate
+DSE_RATE = 32728 # native mixing rate
 
 class _ThreadWorker(QObject):
     def __init__(self, parent=None):
@@ -47,19 +49,18 @@ class _ThreadWorker(QObject):
     def _run(self):
         raise NotImplementedError
 
-CHECKPOINT_SECONDS = 4.0 # snapshot interval, so a seek is at most a 4s ffwd
-RACE_STEP_FRAMES = 8820 # racer step size (~0.2s), yields GIL between
-RACE_YIELD = 0.0005 # racer GIL yield per step
-PRODUCE_CHUNK_FRAMES = 1024 # audio push size (small > frequent GIL handoff)
-PRODUCE_YIELD = 0.001 # producer GIL yield per push
-LIVE_PRIME_SECONDS = 0.08 # mirrors audio.live_push prime
+CHECKPOINT_SECONDS = 4.0
+RACE_STEP_FRAMES = 8820
+RACE_YIELD = 0.0005
+PRODUCE_CHUNK_FRAMES = 1024 # small chunks hand the GIL over often
+PRODUCE_YIELD = 0.001
 
 class _Checkpoints:
-    """Thread-safe LiveRenderer snapshots sorted by emitted frame."""
+    """Thread-safe store of renderer snapshots, sorted by emitted frame."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._items = [] # (emitted, snapshot), sorted by emitted
+        self._items = [] # (emitted, snapshot) pairs, sorted by emitted
 
     def add(self, snap):
         with self._lock:
@@ -76,9 +77,9 @@ class _Checkpoints:
             return best
 
 class LiveWorker(_ThreadWorker):
-    """Seamless music: on-demand synthesis into a ring buffer with instant seek."""
+    """Live playback of one sequence rendered on demand."""
 
-    meta = Signal(object, object) # request key, RenderResult (audio=None)
+    meta = Signal(object, object) # request key, RenderResult without audio
     failed = Signal(object, str) # request key, error message
 
     def __init__(self, key, sdat, seqarc, entry, rate, resolver, parent=None):
@@ -91,25 +92,28 @@ class LiveWorker(_ThreadWorker):
         self._resolver = resolver
         self._cancel = threading.Event()
         self._ckpts = _Checkpoints()
-        self._args = None
-        self._prio = 0
+        self._rbid = None
+        self._variables = None
+        self._kind = None
         self._label = ''
 
     def cancel(self):
         self._cancel.set()
 
     def _new_renderer(self):
-        return LiveRenderer(*self._args, player_prio=self._prio, loop_passes=2)
+        r = sequence_renderer(self._sdat, self._seqarc.blob, self._entry, self._rbid, self._rate, variables=self._variables)
+        self._kind = type(r)
+        return r
 
     def _reseed(self, target):
-        """Renderer positioned at target content frames."""
+        """Return a renderer positioned at the target frame."""
         snap = self._ckpts.nearest(target)
-        r = LiveRenderer.from_snapshot(snap) if snap is not None else self._new_renderer()
+        r = self._kind.from_snapshot(snap) if snap is not None else self._new_renderer()
         r.fast_forward_to(target)
         return r
 
     def _render_chunk(self, renderer, loop_end):
-        """Produce one audio block, returns (block, content_start) or (None, None)."""
+        """Return the next audio block and its start frame, or (None, None) at the end."""
         parts = []
         got = 0
         content_start = None
@@ -129,7 +133,7 @@ class LiveWorker(_ThreadWorker):
         return block, content_start
 
     def _racer(self, token, yield_gil=True):
-        """State-only run building checkpoints and the exact length and loop marks."""
+        """Run the renderer without audio output to record checkpoints, length and loop marks."""
         try:
             r = self._new_renderer()
             self._ckpts.add(r.snapshot())
@@ -148,26 +152,22 @@ class LiveWorker(_ThreadWorker):
                 return
             total = r.emitted
             marks = r.loop_marks
-            looped = r.ply.loop_detected
+            looped = r.loop_detected
             if token is not None:
                 audio.live_set_total(token, total, exact=True, loop_marks=marks)
             if total == 0:
-                # nothing to play: report the one-shot status + cause
-                self._emit(self.meta, self._key, render_one(
-                    self._sdat, self._seqarc, self._entry, self._rate, self._resolver))
+                # no content, report the reason from a one-shot render
+                self._emit(self.meta, self._key, render_one(self._sdat, self._seqarc, self._entry, self._rate, self._resolver))
                 return
             ls = marks[0] / self._rate if marks else None
             le = marks[1] / self._rate if marks else None
-            res = RenderResult(
-                self._entry.index, self._entry.name,
-                'loop' if looped else 'ok', self._label,
-                total / self._rate, ls, le, None)
+            res = RenderResult(self._entry.index, self._entry.name, 'loop' if looped else 'ok', self._label, total / self._rate, ls, le, None)
             self._emit(self.meta, self._key, res)
         except Exception:
             pass
 
     def _wait_for_seek(self, token):
-        """Stay alive after the natural end so a later drag can re-seed."""
+        """Wait after the natural end, return True on a seek request and False on cancel."""
         while not self._cancel.is_set():
             if audio.live_seek_pending(token):
                 return True
@@ -182,22 +182,25 @@ class LiveWorker(_ThreadWorker):
         try:
             rbid = self._resolver.resolve(entry)
             self._label = str(entry.bank_id) if rbid == entry.bank_id else f'{entry.bank_id}->{rbid}'
-            bank, wave_arc = self._sdat.bank(rbid)
+            self._rbid = rbid
+            # program chosen by the game, the preview picks the first usable instrument
+            self._variables = preview_variables(self._sdat, self._seqarc.blob, entry, rbid)
+            renderer = self._new_renderer()
         except Exception as exc:
             self._emit(self.meta, key, RenderResult(entry.index, entry.name, 'error', str(entry.bank_id), error=str(exc)))
             return
 
-        self._prio = entry.cpr or 0
-        self._args = (self._seqarc.blob, entry.offset, bank, wave_arc, entry.volume, self._rate)
-
         token = audio.live_begin(self._rate)
 
-        self._racer(token, yield_gil=False)
+        if self._kind is LleRenderer:
+            # the length is measured in a background thread
+            threading.Thread(target=self._racer, args=(token, True), daemon=True).start()
+        else:
+            self._racer(token, yield_gil=False)
 
         if token is None or self._cancel.is_set():
             return
 
-        renderer = self._new_renderer()
         try:
             while not self._cancel.is_set():
                 target = audio.consume_seek(token)
@@ -228,7 +231,7 @@ class LiveWorker(_ThreadWorker):
                     w = audio.live_push(token, content_start + off, block[off:])
                     if w == 0:
                         if audio.live_seek_pending(token):
-                            break # abandon this block, the seek is handled next loop
+                            break # drop this block, a seek is pending
                         audio.live_wait_space(token, 0.05)
                     else:
                         off += w
@@ -237,7 +240,7 @@ class LiveWorker(_ThreadWorker):
             self._emit(self.failed, key, str(exc))
 
 class CtrPreviewWorker(_ThreadWorker):
-    """Full in-memory render of one 3DS CSAR sound for preview."""
+    """Renders one 3DS CSAR sound fully in memory for preview."""
 
     done = Signal(object, object)
     failed = Signal(object, str)
@@ -256,8 +259,7 @@ class CtrPreviewWorker(_ThreadWorker):
 
     def _run(self):
         try:
-            res, _chans, _native_rate, _loop = render_ctr_one(
-                self._archive, self._sound, self._rate, layer=self._layer)
+            res, _chans, _native_rate, _loop = render_ctr_one(self._archive, self._sound, self._rate, layer=self._layer)
         except Exception as exc:
             self._emit(self.failed, self._key, str(exc))
             return
@@ -266,9 +268,9 @@ class CtrPreviewWorker(_ThreadWorker):
         self._emit(self.done, self._key, res)
 
 class CtrLiveWorker(_ThreadWorker):
-    """Seamless 3DS sequence: on-demand synthesis into a ring buffer with instant seek."""
+    """Live playback of one 3DS sequence rendered on demand."""
 
-    meta = Signal(object, object) # request key, RenderResult (audio=None)
+    meta = Signal(object, object) # request key, RenderResult without audio
     failed = Signal(object, str) # request key, error message
 
     def __init__(self, key, archive, sound, rate, parent=None):
@@ -288,14 +290,14 @@ class CtrLiveWorker(_ThreadWorker):
         return CtrLiveRenderer(*self._args, loop_passes=2, base_vol=self._sound.volume)
 
     def _reseed(self, target):
-        """Renderer positioned at target content frames."""
+        """Return a renderer positioned at the target frame."""
         snap = self._ckpts.nearest(target)
         r = CtrLiveRenderer.from_snapshot(snap) if snap is not None else self._new_renderer()
         r.fast_forward_to(target)
         return r
 
     def _render_chunk(self, renderer, loop_end):
-        """Produce one audio block, returns (block, content_start) or (None, None)."""
+        """Return the next audio block and its start frame, or (None, None) at the end."""
         parts = []
         got = 0
         content_start = None
@@ -315,7 +317,7 @@ class CtrLiveWorker(_ThreadWorker):
         return block, content_start
 
     def _racer(self, token, yield_gil=True):
-        """State-only run building checkpoints and the exact length and loop marks."""
+        """Run the renderer without audio output to record checkpoints, length and loop marks."""
         try:
             r = self._new_renderer()
             self._ckpts.add(r.snapshot())
@@ -337,22 +339,19 @@ class CtrLiveWorker(_ThreadWorker):
             if token is not None:
                 audio.live_set_total(token, total, exact=True, loop_marks=marks)
             if total == 0:
-                # nothing to play: report the one-shot status + cause
+                # no content, report the reason from a one-shot render
                 res, _chans, _native_rate, _loop = render_ctr_one(self._archive, self._sound, self._rate, keep_audio=False)
                 self._emit(self.meta, self._key, res)
                 return
             ls = marks[0] / self._rate if marks else None
             le = marks[1] / self._rate if marks else None
-            res = RenderResult(
-                self._sound.index, self._sound.name,
-                'loop' if marks else 'ok', KIND_LABEL[self._sound.kind],
-                total / self._rate, ls, le, None)
+            res = RenderResult(self._sound.index, self._sound.name, 'loop' if marks else 'ok', KIND_LABEL[self._sound.kind], total / self._rate, ls, le, None)
             self._emit(self.meta, self._key, res)
         except Exception:
             pass
 
     def _wait_for_seek(self, token):
-        """Stay alive after the natural end so a later drag can re-seed."""
+        """Wait after the natural end, return True on a seek request and False on cancel."""
         while not self._cancel.is_set():
             if audio.live_seek_pending(token):
                 return True
@@ -406,7 +405,7 @@ class CtrLiveWorker(_ThreadWorker):
                     w = audio.live_push(token, content_start + off, block[off:])
                     if w == 0:
                         if audio.live_seek_pending(token):
-                            break # abandon
+                            break # drop this block, a seek is pending
                         audio.live_wait_space(token, 0.05)
                     else:
                         off += w
@@ -415,9 +414,9 @@ class CtrLiveWorker(_ThreadWorker):
             self._emit(self.failed, key, str(exc))
 
 class DseLiveWorker(_ThreadWorker):
-    """Seamless DSE sequence: on-demand synthesis into a ring buffer with instant seek."""
+    """Live playback of one DSE sequence rendered on demand."""
 
-    meta = Signal(object, object) # request key, RenderResult (audio=None)
+    meta = Signal(object, object) # request key, RenderResult without audio
     failed = Signal(object, str) # request key, error message
 
     def __init__(self, key, archive, entry, parent=None):
@@ -437,14 +436,14 @@ class DseLiveWorker(_ThreadWorker):
         return DseLiveRenderer(*self._args, out_rate=self._rate, drain_held=self._entry.kind == 'sfx')
 
     def _reseed(self, target):
-        """Renderer positioned at target content frames."""
+        """Return a renderer positioned at the target frame."""
         snap = self._ckpts.nearest(target)
         r = DseLiveRenderer.from_snapshot(snap) if snap is not None else self._new_renderer()
         r.fast_forward_to(target)
         return r
 
     def _render_chunk(self, renderer):
-        """Produce one audio block, returns (block, content_start) or (None, None)."""
+        """Return the next audio block and its start frame, or (None, None) at the end."""
         parts = []
         got = 0
         content_start = None
@@ -462,7 +461,7 @@ class DseLiveWorker(_ThreadWorker):
         return block, content_start
 
     def _racer(self, token, yield_gil=True):
-        """State-only run building checkpoints and the exact length."""
+        """Run the renderer without audio output to record checkpoints and length."""
         try:
             r = self._new_renderer()
             self._ckpts.add(r.snapshot())
@@ -483,19 +482,17 @@ class DseLiveWorker(_ThreadWorker):
             if token is not None:
                 audio.live_set_total(token, total, exact=True)
             if total == 0 or not r.sounding:
-                # nothing audible: report the one-shot status + cause
+                # nothing audible, report the reason from a one-shot render
                 res, _audio, _rate, _loop = render_dse_one(self._archive, self._entry, self._rate, keep_audio=False)
                 self._emit(self.meta, self._key, res)
                 return
-            res = RenderResult(
-                self._entry.index, self._entry.name, 'ok', DSE_KIND_LABEL[self._entry.kind],
-                total / self._rate, None, None, None, rate=self._rate)
+            res = RenderResult(self._entry.index, self._entry.name, 'ok', DSE_KIND_LABEL[self._entry.kind], total / self._rate, None, None, None, rate=self._rate)
             self._emit(self.meta, self._key, res)
         except Exception:
             pass
 
     def _wait_for_seek(self, token):
-        """Stay alive after the natural end so a later drag can re-seed."""
+        """Wait after the natural end, return True on a seek request and False on cancel."""
         while not self._cancel.is_set():
             if audio.live_seek_pending(token):
                 return True
@@ -532,7 +529,7 @@ class DseLiveWorker(_ThreadWorker):
                     w = audio.live_push(token, content_start + off, block[off:])
                     if w == 0:
                         if audio.live_seek_pending(token):
-                            break # abandon
+                            break # drop this block, a seek is pending
                         audio.live_wait_space(token, 0.05)
                     else:
                         off += w
@@ -541,7 +538,7 @@ class DseLiveWorker(_ThreadWorker):
             self._emit(self.failed, key, str(exc))
 
 class DsePreviewWorker(_ThreadWorker):
-    """Full in-memory render of one DSE sequence for preview."""
+    """Renders one DSE sequence fully in memory for preview."""
 
     done = Signal(object, object)
     failed = Signal(object, str)
@@ -567,7 +564,7 @@ class DsePreviewWorker(_ThreadWorker):
         self._emit(self.done, self._key, res)
 
 class StrmPreviewWorker(_ThreadWorker):
-    """In-memory decode of one SDAT streamed sound for preview."""
+    """Decodes one SDAT stream fully in memory for preview."""
 
     done = Signal(object, object)
     failed = Signal(object, str)
@@ -594,7 +591,7 @@ class StrmPreviewWorker(_ThreadWorker):
         self._emit(self.done, self._key, res)
 
 class BatchWorker(_ThreadWorker):
-    """Rip a list of tagged jobs to disk with progress and cancellation."""
+    """Writes a list of jobs to disk, reporting progress and supporting cancellation."""
 
     batch_progress = Signal(int, int, object) # done, total, RenderResult
     archive_done = Signal(object) # per-job summary dict
@@ -635,7 +632,7 @@ class BatchWorker(_ThreadWorker):
         if kind == 'strm':
             return len(self._strm_ids(sk, sel))
         if kind == 'carc':
-            # files written, so a multi-layer stream counts for what it produces
+            # counts output files, a stream may produce several
             sdat = self._sdat(sk)
             members = sdat.folders[ident]
             if sel is not None:
@@ -668,8 +665,7 @@ class BatchWorker(_ThreadWorker):
             audio.pause()
         try:
             summaries = []
-            grand_total = sum(self._job_size(j[0], j[1], j[2], j[3], j[4] if len(j) > 4 else None)
-                              for j in self._jobs)
+            grand_total = sum(self._job_size(j[0], j[1], j[2], j[3], j[4] if len(j) > 4 else None) for j in self._jobs)
             base = 0
             for sk, kind, ident, sel, layers in self._jobs:
                 if self._cancel.is_set():
@@ -680,60 +676,20 @@ class BatchWorker(_ThreadWorker):
                     self._emit(self.batch_progress, _base + done, grand_total, res)
 
                 if kind == 'carc':
-                    summary = rip_ctr_folder(
-                        sdat,
-                        ident,
-                        self._out_root,
-                        rate=self._rate,
-                        only=sel,
-                        layers=layers,
-                        stream_mode=self._stream_mode,
-                        all_groups=self._group_all,
-                        progress=progress,
-                        should_cancel=self._cancel.is_set,
-                    )
+                    summary = rip_ctr_folder(sdat, ident, self._out_root, rate=self._rate, only=sel, layers=layers, stream_mode=self._stream_mode, all_groups=self._group_all, progress=progress, should_cancel=self._cancel.is_set)
                 elif kind == 'dse':
-                    summary = rip_dse_folder(
-                        sdat,
-                        ident,
-                        self._out_root,
-                        rate=DSE_RATE,
-                        only=sel,
-                        progress=progress,
-                        should_cancel=self._cancel.is_set,
-                    )
+                    summary = rip_dse_folder(sdat, ident, self._out_root, rate=DSE_RATE, only=sel, progress=progress, should_cancel=self._cancel.is_set)
                 elif kind == 'seq':
-                    summary = rip_sequences(
-                        sdat,
-                        self._seq_ids(sk, sel),
-                        self._out_root,
-                        rate=self._rate,
-                        override_map=self._override,
-                        progress=progress,
-                        should_cancel=self._cancel.is_set,
-                    )
+                    summary = rip_sequences(sdat, self._seq_ids(sk, sel), self._out_root, rate=self._rate, override_map=self._override, progress=progress, should_cancel=self._cancel.is_set)
                 elif kind == 'strm':
-                    summary = rip_streams(
-                        sdat,
-                        self._strm_ids(sk, sel),
-                        self._out_root,
-                        progress=progress,
-                        should_cancel=self._cancel.is_set,
-                    )
+                    summary = rip_streams(sdat, self._strm_ids(sk, sel), self._out_root, progress=progress, should_cancel=self._cancel.is_set)
                 else:
-                    summary = rip_archive(
-                        sdat,
-                        ident,
-                        self._out_root,
-                        rate=self._rate,
-                        override_map=self._override,
-                        only=sel,
-                        progress=progress,
-                        should_cancel=self._cancel.is_set,
-                    )
+                    summary = rip_archive(sdat, ident, self._out_root, rate=self._rate, override_map=self._override, only=sel, progress=progress, should_cancel=self._cancel.is_set)
                 summaries.append(summary)
                 self._emit(self.archive_done, summary)
                 base += self._job_size(sk, kind, ident, sel, layers)
+            if not self._cancel.is_set():
+                self._emit(self.batch_progress, grand_total, grand_total, None)
             self._emit(self.batch_done, summaries)
         except Exception as exc:
             self._emit(self.failed, str(exc))

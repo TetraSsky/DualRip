@@ -1,6 +1,4 @@
-"""
-DualRip GUI launcher (PyInstaller entry point).
-"""
+"""GUI entry point."""
 
 import sys
 

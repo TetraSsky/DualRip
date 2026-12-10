@@ -2,7 +2,7 @@
 
 import json
 import os
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QElapsedTimer, QSettings, QTimer, Qt
 from PySide6.QtGui import QFontDatabase, QPalette
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -23,10 +23,10 @@ from PySide6.QtWidgets import (
 from ..bankmap import parse_bank_map
 from .workers import BatchWorker
 
-RATES = ('32728', '44100', '48000') # presets, combo stays editable
+RATES = ('32728', '44100', '48000') # presets, the combo box stays editable
 RATE_MIN, RATE_MAX = 8000, 192000
 EXPORT_DIALOG_SIZE = (680, 460)
-LOG_MAX_LINES = 20000 # prevent unbounded log growth on huge batches
+LOG_MAX_LINES = 20000 # bounds the log on large batches
 
 STREAM_MODES = (
     ('multiple', 'One file per layer (c0-1, c2-3, ...)'),
@@ -34,6 +34,16 @@ STREAM_MODES = (
     ('both', 'Both'),
 )
 STREAM_MODE_DEFAULT = 'multiple'
+
+def _clock_text(seconds):
+    """Format seconds as H:MM:SS, or M:SS below an hour."""
+    s = int(seconds)
+    h, m = s // 3600, s // 60 % 60
+    return f'{h}:{m:02d}:{s % 60:02d}' if h else f'{m}:{s % 60:02d}'
+
+def _duration_text(seconds):
+    """Format seconds as "X.Y s" below a minute, else as H:MM:SS."""
+    return f'{seconds:.1f} s' if seconds < 60 else _clock_text(seconds)
 
 def load_settings():
     s = QSettings('DualRip', 'DualRip')
@@ -57,7 +67,7 @@ def save_settings(values):
         s.setValue(k, v)
 
 def load_recent_files():
-    """[{'path': str, 'sdats': [int, ...] or None}], most recent first."""
+    """Return the recent file entries, most recent first."""
     s = QSettings('DualRip', 'DualRip')
     try:
         entries = json.loads(s.value('recent_files', '[]') or '[]')
@@ -70,7 +80,7 @@ def save_recent_files(entries):
     s.setValue('recent_files', json.dumps(entries))
 
 class SettingsDialog(QDialog):
-    """Settings dialog."""
+    """Dialog for application settings."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle('Settings')
@@ -95,11 +105,11 @@ class SettingsDialog(QDialog):
         form.addRow('Sample rate (Hz)', self.cb_rate)
 
         self.ed_map = QLineEdit(cur['bank_map'])
-        self.ed_map.setPlaceholderText('e.g. 4=32+33+43,30=6 (empty = automatic)')
+        self.ed_map.setPlaceholderText('4=32+33+43,30=6 (empty = automatic)')
         form.addRow('Bank map override', self.ed_map)
 
         self.ed_group = QLineEdit(cur.get('group', ''))
-        self.ed_group.setPlaceholderText('e.g. GROUP_NAME (empty = report ambiguity)')
+        self.ed_group.setPlaceholderText('GROUP_NAME (empty = report ambiguity)')
         form.addRow('3DS group variant', self.ed_group)
 
         row9 = QHBoxLayout()
@@ -111,7 +121,7 @@ class SettingsDialog(QDialog):
         row9.addWidget(btn9)
         form.addRow('3DS boot ROM (boot9.bin)', row9)
 
-        hint = QLabel('Bank map replaces the automatic resolution of NULL/ dynamic bank slots. Candidates separated by "+" are tried in order; the first bank able to play all the entry\'s instruments wins.')
+        hint = QLabel('Bank map replaces the automatic resolution of NULL/ dynamic bank slots. Candidates separated by "+" are tried in order, the first bank able to play all the entry\'s instruments wins.')
         hint.setWordWrap(True)
         hint.setForegroundRole(QPalette.PlaceholderText)
 
@@ -130,9 +140,7 @@ class SettingsDialog(QDialog):
             self.ed_out.setText(d)
 
     def _browse_boot9(self):
-        f, _ = QFileDialog.getOpenFileName(
-            self, '3DS boot ROM', self.ed_boot9.text(),
-            'Boot ROM (*.bin);;All files (*)')
+        f, _ = QFileDialog.getOpenFileName(self, '3DS boot ROM', self.ed_boot9.text(), 'Boot ROM (*.bin);;All files (*)')
         if f:
             self.ed_boot9.setText(f)
 
@@ -153,19 +161,17 @@ class SettingsDialog(QDialog):
         if boot9 and not os.path.isfile(boot9):
             QMessageBox.warning(self, 'Settings', 'Boot ROM file not found.')
             return
-        save_settings(
-            {
-                'out_dir': self.ed_out.text().strip(),
-                'rate': rate,
-                'bank_map': self.ed_map.text().strip(),
-                'boot9': boot9,
-                'group': self.ed_group.text().strip(),
-            }
-        )
+        save_settings({
+            'out_dir': self.ed_out.text().strip(),
+            'rate': rate,
+            'bank_map': self.ed_map.text().strip(),
+            'boot9': boot9,
+            'group': self.ed_group.text().strip(),
+        })
         self.accept()
 
 class ExportDialog(QDialog):
-    """Confirmation and live-log window for a batch export."""
+    """Confirmation dialog and live log for a batch export."""
 
     def __init__(self, sdats, jobs, rate, override_map, parent=None):
         super().__init__(parent)
@@ -176,14 +182,14 @@ class ExportDialog(QDialog):
         self._rate = rate
         self._override = override_map
         self._worker = None
+        self._cancelled = False
 
         settings = load_settings()
         self._mode = settings['stream_mode']
 
         lay = QVBoxLayout(self)
 
-        total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode)
-                    for sk, kind, ident, sel, layers in jobs)
+        total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in jobs)
         self.lbl_summary = QLabel(f'{total} items from {len(jobs)} group(s), {rate} Hz')
         lay.addWidget(self.lbl_summary)
 
@@ -224,6 +230,16 @@ class ExportDialog(QDialog):
         self.progress.setVisible(False)
         lay.addWidget(self.progress)
 
+        self.lbl_time = QLabel('')
+        self.lbl_time.setAlignment(Qt.AlignHCenter | Qt.AlignVCenter)
+        lay.addWidget(self.lbl_time)
+
+        # elapsed time and remaining time estimate
+        self._clock = QElapsedTimer()
+        self._tick = QTimer(self)
+        self._tick.setInterval(1000)
+        self._tick.timeout.connect(self._show_time)
+
         btns = QHBoxLayout()
         btns.addStretch(1)
         self.btn_export = QPushButton('Export')
@@ -235,7 +251,7 @@ class ExportDialog(QDialog):
         lay.addLayout(btns)
 
     def _sdat(self, sk):
-        """Return the SdatFile for sdat_key sk."""
+        """Return the SdatFile stored under key sk."""
         return self._sdats[sk][1]
 
     def _all_seq_ids(self, sk):
@@ -338,11 +354,11 @@ class ExportDialog(QDialog):
         return self._mode
 
     def _groups_toggled(self, checked):
-        """Remember the group-variant choice with the other export settings."""
+        """Save the group variant option."""
         save_settings({'group_all': bool(checked)})
 
     def _mode_changed(self, *_):
-        """Recompute the item count and the plan for chosen stream output."""
+        """Update the item count and the plan for the selected stream mode."""
         self._mode = self.cb_mode.currentData() or STREAM_MODE_DEFAULT
         save_settings({'stream_mode': self._mode})
         total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in self._jobs)
@@ -356,10 +372,16 @@ class ExportDialog(QDialog):
             QMessageBox.warning(self, 'Export', 'Choose an output folder.')
             return
         os.makedirs(out, exist_ok=True)
+        self._cancelled = False
         self.btn_export.setEnabled(False)
         self.ed_out.setEnabled(False)
         self.cb_mode.setEnabled(False)
         self.progress.setVisible(True)
+        self.progress.setMaximum(0)
+        self.progress.setValue(0)
+        self._clock.start()
+        self._tick.start()
+        self._show_time()
         self.log.appendPlainText(f'Exporting to {out}')
         self._worker = BatchWorker(self._sdats, self._jobs, out, self._rate, self._override, self.cb_mode.currentData() or STREAM_MODE_DEFAULT, self.chk_groups.isChecked())
         self._worker.batch_progress.connect(self._on_progress)
@@ -371,6 +393,9 @@ class ExportDialog(QDialog):
     def _on_progress(self, done, total, res):
         self.progress.setMaximum(total)
         self.progress.setValue(done)
+        self._show_time()
+        if res is None:
+            return
         if res.status in ('ok', 'loop'):
             extra = f'{res.duration:7.2f}s'
             if res.loop_start is not None:
@@ -385,33 +410,51 @@ class ExportDialog(QDialog):
     def _on_archive_done(self, summary):
         if summary.get('note'):
             self.log.appendPlainText(f"note: {summary['note']}")
-        self.log.appendPlainText(
-            f"== {summary['arc_name']}: "
-            f"{summary['ok'] + summary['loop']} WAV written "
-            f"({summary['loop']} looping), {summary['empty']} empty"
-            + (f", {summary['error']} errors" if summary['error'] else '')
-            + (' - CANCELLED' if summary['cancelled'] else '')
-        )
+        self.log.appendPlainText(f"== {summary['arc_name']}: " f"{summary['ok'] + summary['loop']} WAV written " f"({summary['loop']} looping), {summary['empty']} empty" + (f", {summary['error']} errors" if summary['error'] else '') + (' - CANCELLED' if summary['cancelled'] else ''))
         self.log.appendPlainText('')
 
+    def _show_time(self):
+        """Update the elapsed time and the estimated remaining time."""
+        elapsed = self._clock.elapsed() / 1000.0
+        done, total = self.progress.value(), self.progress.maximum()
+        if done <= 0 or total <= 0 or done >= total:
+            text = f'{_clock_text(elapsed)} elapsed'
+        else:
+            left = elapsed * (total - done) / done
+            text = f'{_clock_text(elapsed)} elapsed ┃ (estimated) {_clock_text(left)} remaining ┃ {done:,}/{total:,} files'
+        if text != self.lbl_time.text():
+            self.lbl_time.setText(text)
+
     def _finish_worker(self):
+        self._tick.stop()
         worker, self._worker = self._worker, None
         if worker is not None:
             worker.wait()
 
     def _on_done(self, _summaries):
         self._finish_worker()
-        self.log.appendPlainText('Done.')
-        self.progress.setValue(self.progress.maximum())
+        elapsed = self._clock.elapsed() / 1000.0
+        if self._cancelled:
+            done = self.progress.value()
+            total = self.progress.maximum()
+            self.log.appendPlainText(f'Cancelled after {_duration_text(elapsed)} ({done}/{total} files).')
+            self.lbl_time.setText(f'{_clock_text(elapsed)} elapsed ┃ {done:,}/{total:,} files (cancelled)')
+        else:
+            total = self.progress.maximum()
+            self.log.appendPlainText(f'Done in {_duration_text(elapsed)}.')
+            self.lbl_time.setText(f'{_clock_text(elapsed)} elapsed ┃ {total:,}/{total:,} files')
+        self.btn_cancel.setVisible(True)
         self.btn_cancel.setText('Close')
 
     def _on_failed(self, msg):
         self._finish_worker()
         self.log.appendPlainText(f'FAILED: {msg}')
+        self.lbl_time.setText(f'failed after {_clock_text(self._clock.elapsed() / 1000.0)}')
         self.btn_cancel.setText('Close')
 
     def _cancel_or_close(self):
         if self._worker is not None:
+            self._cancelled = True
             self._worker.cancel()
             self.log.appendPlainText('Cancelling...')
         else:
@@ -419,5 +462,6 @@ class ExportDialog(QDialog):
 
     def closeEvent(self, event):
         if self._worker is not None:
+            self._cancelled = True
             self._worker.cancel()
         event.accept()

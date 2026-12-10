@@ -4,21 +4,23 @@ import csv
 import os
 import struct
 import numpy as np
-from .bankmap import BankResolver, empty_reason
-from .engine.sdat.render import render_entry
+from .bankmap import BankResolver, empty_reason, game_program_variable
+from .engine.lle import LayoutError, LleRenderer
+from .engine.lle.cpu import CpuError
+from .engine.sdat.render import LiveRenderer
 
 def write_wav(path, stereo, rate, loop=None):
-    """Minimal RIFF writer, loop points go in a smpl chunk."""
+    """Stereo int16 audio written as a WAV file, with loop points in a smpl chunk."""
     data = stereo.tobytes()
-    # fmt: PCM (1), stereo, rate, byte rate, block align (2ch x 16bit), bits
+    # fmt chunk: PCM format 1, 2 channels, block align 4, 16 bits
     fmt = struct.pack('<HHIIHH', 1, 2, rate, rate * 4, 4, 16)
     chunks = [(b'fmt ', fmt), (b'data', data)]
     if loop is not None:
         start, end = int(loop[0]), int(loop[1])
         end = max(end - 1, start) # smpl dwEnd is the last sample included
-        # smpl header: manufacturer, product, sample period (ns), MIDI unity note, pitch fraction, SMPTE, 1 loop, 0 extra
+        # smpl header: 9 u32 fields, then one loop record
         smpl = struct.pack('<9I', 0, 0, 1000000000 // rate, 60, 0, 0, 0, 1, 0)
-        # loop record: id, type (0 = forward), start, end, fraction, count (inf)
+        # loop record: id, type 0 (forward), start, end, fraction, play count 0 (infinite)
         smpl += struct.pack('<6I', 0, 0, start, end, 0, 0)
         chunks.append((b'smpl', smpl))
     payload = b''
@@ -30,7 +32,7 @@ def write_wav(path, stereo, rate, loop=None):
         f.write(b'RIFF' + struct.pack('<I', 4 + len(payload)) + b'WAVE' + payload)
 
 def write_wav_channels(path, audio, rate, loop=None):
-    """RIFF writer for an (n, channels) array, keeping the source channel count."""
+    """(n, channels) array written as a WAV file, keeping its channel count."""
     channels = audio.shape[1] if audio.ndim > 1 else 1
     block = channels * 2
     fmt = struct.pack('<HHIIHH', 1, channels, rate, rate * block, block, 16)
@@ -50,7 +52,7 @@ def write_wav_channels(path, audio, rate, loop=None):
         f.write(b'RIFF' + struct.pack('<I', 4 + len(payload)) + b'WAVE' + payload)
 
 def _to_stereo(audio):
-    """An (n, channels) array as stereo, mono duplicated to both sides."""
+    """Stereo view of an (n, channels) array, with mono duplicated to both sides."""
     if audio.ndim == 1:
         return np.column_stack((audio, audio))
     if audio.shape[1] == 1:
@@ -61,7 +63,7 @@ def sanitize(name):
     return ''.join(c if c.isalnum() or c in '_-' else '_' for c in name)
 
 class RenderResult:
-    """Outcome of rendering one entry (audio kept in memory)."""
+    """Outcome of one rendered entry, with the audio kept in memory."""
 
     __slots__ = (
         'index',
@@ -75,22 +77,10 @@ class RenderResult:
         'error',
         'rate',
         'reason',
+        'variant',
     )
 
-    def __init__(
-        self,
-        index,
-        name,
-        status,
-        bank_label='',
-        duration=0.0,
-        loop_start=None,
-        loop_end=None,
-        audio=None,
-        error='',
-        rate=None,
-        reason='',
-    ):
+    def __init__(self, index, name, status, bank_label='', duration=0.0, loop_start=None, loop_end=None, audio=None, error='', rate=None, reason=''):
         self.index = index
         self.name = name
         self.status = status # ok | loop | empty | null | error
@@ -100,11 +90,100 @@ class RenderResult:
         self.loop_end = loop_end
         self.audio = audio # int16 stereo ndarray, or None
         self.error = error
-        self.rate = rate # BCSTM rate (3DS Streams)
-        self.reason = reason # why an entry rendered empty (*if known)
+        self.rate = rate # native sample rate of a 3DS stream
+        self.reason = reason # reason an entry rendered empty, if known
+        self.variant = '' # file name suffix when several renders exist for one entry
 
-def render_one(sdat, seqarc, entry, rate=44100, resolver=None):
-    """Render one entry in memory."""
+def sequence_renderer(sdat, blob, entry, bank_id, rate, refusals=None, variables=None):
+    """Renderer for one entry, using the ROM's sound driver when present and the engine otherwise."""
+    if sdat.program is not None:
+        bank, swars = sdat.raw_bank(bank_id)
+        try:
+            return LleRenderer(sdat.program, blob, entry.offset, bank, swars, entry.volume, rate, player_prio=entry.cpr or 0, variables=variables)
+        except (LayoutError, CpuError):
+            pass # let the engine render it
+    bank, wave_arc = sdat.bank(bank_id)
+    return LiveRenderer(blob, entry.offset, bank, wave_arc, entry.volume, rate, player_prio=entry.cpr or 0, refusals=refusals, variables=variables)
+
+def program_choices(sdat, blob, entry, bank_id):
+    """Program selection variable and distinct program groups, or None when the program is fixed."""
+    var = game_program_variable(blob, entry.offset)
+    meta = sdat.bank_meta(bank_id) if var is not None else None
+    if meta is None:
+        return None
+    groups = {}
+    for p, e in enumerate(meta[0]):
+        key = (e.record, tuple((n.lowNote, n.highNote, n.record) + ((n.swav, n.swar, n.noteNumber, n.attackRate, n.decayRate, n.sustainLevel, n.releaseRate, n.pan) if hasattr(n, 'swav') else ()) for n in e.instruments))
+        groups.setdefault(key, []).append(p)
+    return var, list(groups.values())
+
+def preview_variables(sdat, blob, entry, bank_id):
+    """Single-variable program choice for the entry, or None."""
+    choices = program_choices(sdat, blob, entry, bank_id)
+    if choices is None:
+        return None
+    var, groups = choices
+    entries = sdat.bank_meta(bank_id)[0]
+    return next(({var: values[0]} for values in groups if entries[values[0]].record), None)
+
+def _spans(values):
+    """Comma-separated spans of sorted values."""
+    out = []
+    for v in values:
+        if out and v == out[-1][1] + 1:
+            out[-1][1] = v
+        else:
+            out.append([v, v])
+    return ', '.join(str(a) if a == b else f'{a}-{b}' for a, b in out)
+
+def render_variants(sdat, seqarc, entry, rate=44100, resolver=None):
+    """List of renders for one entry, one per distinct program when the game selects it, else a single render."""
+    if entry.offset is None:
+        return [render_one(sdat, seqarc, entry, rate, resolver)]
+    if resolver is None:
+        resolver = BankResolver(sdat, seqarc)
+    try:
+        choices = program_choices(sdat, seqarc.blob, entry, resolver.resolve(entry))
+    except Exception:
+        choices = None
+    if choices is None:
+        return [render_one(sdat, seqarc, entry, rate, resolver)]
+    var, groups = choices
+    found = []
+    for values in groups:
+        res = render_one(sdat, seqarc, entry, rate, resolver, {var: values[0]})
+        if res.status not in ('ok', 'loop'):
+            continue
+        same = next((f for f in found if np.array_equal(f[1].audio, res.audio)), None)
+        if same is not None:
+            same[0].extend(values)
+        else:
+            found.append((list(values), res))
+    if not found: # silent whatever the program
+        return [render_one(sdat, seqarc, entry, rate, resolver)]
+    for values, res in found:
+        values.sort()
+        res.name = f'{entry.name} (program from variable {var}: {_spans(values)})'
+        res.variant = f'prg{values[0]}'
+    return [res for _values, res in found]
+
+def wav_name(index, entry, res):
+    return f'{index:03d}_{sanitize(entry.name)}' + (f'_{res.variant}' if res.variant else '') + '.wav'
+
+def render_all(renderer):
+    """Audio, loop flag and loop marks of a renderer run to its end."""
+    parts = []
+    while not renderer.finished:
+        out = renderer.step()
+        if out is not None:
+            parts.append(out)
+    audio = np.concatenate(parts) if parts else np.zeros((0, 2), dtype=np.int16)
+    if getattr(renderer, 'cut', None) is not None:
+        audio = audio[:renderer.cut]
+    return audio, renderer.loop_detected, renderer.loop_marks
+
+def render_one(sdat, seqarc, entry, rate=44100, resolver=None, variables=None):
+    """Result of one entry rendered in memory."""
     if entry.offset is None:
         return RenderResult(entry.index, entry.name, 'null')
     if resolver is None:
@@ -112,46 +191,35 @@ def render_one(sdat, seqarc, entry, rate=44100, resolver=None):
     try:
         rbid = resolver.resolve(entry)
         label = str(entry.bank_id) if rbid == entry.bank_id else f'{entry.bank_id}->{rbid}'
-        bank, wave_arc = sdat.bank(rbid)
         refusals = {}
-        audio, looped, marks = render_entry(seqarc.blob, entry.offset, bank, wave_arc, entry.volume, rate, player_prio=entry.cpr or 0, loop_passes=2, refusals=refusals)
+        renderer = sequence_renderer(sdat, seqarc.blob, entry, rbid, rate, refusals, variables)
+        audio, looped, marks = render_all(renderer)
         peak = int(np.abs(audio.astype(np.int32)).max()) if len(audio) else 0
         if len(audio) == 0 or peak == 0:
+            if isinstance(renderer, LleRenderer):
+                LiveRenderer(seqarc.blob, entry.offset, *sdat.bank(rbid), entry.volume, rate, player_prio=entry.cpr or 0, refusals=refusals, variables=variables).fast_forward_to(1 << 62)
             return RenderResult(entry.index, entry.name, 'empty', label, reason=empty_reason(seqarc.blob, entry, refusals))
         ls = marks[0] / rate if marks else None
         le = marks[1] / rate if marks else None
-        return RenderResult(
-            entry.index,
-            entry.name,
-            'loop' if looped else 'ok',
-            label,
-            len(audio) / rate,
-            ls,
-            le,
-            audio,
-        )
-    except Exception as exc: # keep ripping the rest of the archive
+        return RenderResult(entry.index, entry.name, 'loop' if looped else 'ok', label, len(audio) / rate, ls, le, audio)
+    except Exception as exc: # one failing entry does not stop the archive
         return RenderResult(entry.index, entry.name, 'error', str(entry.bank_id), error=str(exc))
 
 def _peak(res):
-    """Highest absolute sample value of a render, 0 when it kept no audio."""
+    """Highest absolute sample value of a render, or 0 without audio."""
     if res.audio is None or not len(res.audio):
         return 0
     return int(np.abs(res.audio.astype(np.int32)).max())
 
 def manifest_row(index, res, kind='', bank='', entry_volume=None, peak=0):
-    """One manifest.csv row, shared by the SSAR, SSEQ, CSAR and DSE rippers."""
+    """Manifest row for one render."""
     return [
         index,
         res.name,
         kind,
         bank,
         '' if entry_volume is None else entry_volume,
-        (
-            round(res.duration, 3)
-            if res.status in ('ok', 'loop')
-            else (0.0 if res.status == 'empty' else '')
-        ),
+        round(res.duration, 3) if res.status in ('ok', 'loop') else (0.0 if res.status == 'empty' else ''),
         peak if res.status != 'error' else '',
         round(res.loop_start, 3) if res.loop_start is not None else '',
         round(res.loop_end, 3) if res.loop_end is not None else '',
@@ -171,16 +239,8 @@ MANIFEST_HEADER = [
     'status',
 ]
 
-def rip_sequences(
-    sdat,
-    seq_ids,
-    out_root,
-    rate=44100,
-    override_map=None,
-    progress=None,
-    should_cancel=None,
-):
-    """Rip standalone SSEQ music to WAV and manifest.csv."""
+def rip_sequences(sdat, seq_ids, out_root, rate=44100, override_map=None, progress=None, should_cancel=None):
+    """Summary of standalone SSEQ music written to WAV and manifest.csv."""
     out_dir = os.path.join(out_root, 'SSEQ')
     os.makedirs(out_dir, exist_ok=True)
 
@@ -194,16 +254,15 @@ def rip_sequences(
         resolver = BankResolver(sdat, seqarc, override_map)
         if note is None and resolver.note:
             note = resolver.note
-        res = render_one(sdat, seqarc, entry, rate, resolver)
-        counts[res.status] += 1
-        if res.status in ('ok', 'loop'):
-            fn = f'{sid:03d}_{sanitize(res.name)}.wav'
-            marks = None
-            if res.loop_start is not None:
-                marks = (round(res.loop_start * rate), round(res.loop_end * rate))
-            write_wav(os.path.join(out_dir, fn), res.audio, rate, loop=marks)
-        manifest.append(manifest_row(sid, res, 'seq', res.bank_label, entry.volume, _peak(res)))
-        res.audio = None # free memory during long batches
+        for res in render_variants(sdat, seqarc, entry, rate, resolver):
+            counts[res.status] += 1
+            if res.status in ('ok', 'loop'):
+                marks = None
+                if res.loop_start is not None:
+                    marks = (round(res.loop_start * rate), round(res.loop_end * rate))
+                write_wav(os.path.join(out_dir, wav_name(sid, entry, res)), res.audio, rate, loop=marks)
+            manifest.append(manifest_row(sid, res, 'seq', res.bank_label, entry.volume, _peak(res)))
+            res.audio = None # free memory during long batches
         if progress is not None:
             progress(done, len(seq_ids), res)
         if should_cancel is not None and should_cancel():
@@ -225,18 +284,8 @@ def rip_sequences(
         **counts,
     }
 
-
-def rip_archive(
-    sdat,
-    arc_id,
-    out_root,
-    rate=44100,
-    override_map=None,
-    only=None,
-    progress=None,
-    should_cancel=None,
-):
-    """Rip one sequence archive to WAV and manifest.csv."""
+def rip_archive(sdat, arc_id, out_root, rate=44100, override_map=None, only=None, progress=None, should_cancel=None):
+    """Summary of one sequence archive written to WAV and manifest.csv."""
     seqarc = sdat.seqarc(arc_id)
     resolver = BankResolver(sdat, seqarc, override_map)
     out_dir = os.path.join(out_root, f'{arc_id:03d}_{seqarc.name}')
@@ -247,16 +296,15 @@ def rip_archive(
     counts = {'ok': 0, 'loop': 0, 'empty': 0, 'null': 0, 'error': 0}
     cancelled = False
     for done, entry in enumerate(todo, 1):
-        res = render_one(sdat, seqarc, entry, rate, resolver)
-        counts[res.status] += 1
-        if res.status in ('ok', 'loop'):
-            fn = f'{entry.index:03d}_{sanitize(res.name)}.wav'
-            marks = None
-            if res.loop_start is not None:
-                marks = (round(res.loop_start * rate), round(res.loop_end * rate))
-            write_wav(os.path.join(out_dir, fn), res.audio, rate, loop=marks)
-        manifest.append(manifest_row(entry.index, res, 'sfx', res.bank_label, entry.volume, _peak(res)))
-        res.audio = None # free memory during long batches
+        for res in render_variants(sdat, seqarc, entry, rate, resolver):
+            counts[res.status] += 1
+            if res.status in ('ok', 'loop'):
+                marks = None
+                if res.loop_start is not None:
+                    marks = (round(res.loop_start * rate), round(res.loop_end * rate))
+                write_wav(os.path.join(out_dir, wav_name(entry.index, entry, res)), res.audio, rate, loop=marks)
+            manifest.append(manifest_row(entry.index, res, 'sfx', res.bank_label, entry.volume, _peak(res)))
+            res.audio = None # free memory during long batches
         if progress is not None:
             progress(done, len(todo), res)
         if should_cancel is not None and should_cancel():
@@ -287,7 +335,7 @@ def _ctr_chans_to_stereo(chans):
     return np.column_stack((left, right))
 
 def _ctr_empty_reason(sound, stats):
-    """CSAR sound rendered empty: bank rejections, no notes, or a zero entry volume"""
+    """Reason a CSAR sound rendered empty, or an empty string."""
     if stats.get('body empty'):
         return 'unused slot'
     notes = stats.get('notes', 0)
@@ -298,7 +346,7 @@ def _ctr_empty_reason(sound, stats):
     return ''
 
 def render_ctr_one(archive, sound, rate, keep_audio=True, layer=None):
-    """Render one CSAR sound in memory or one stereo layer of a multi-channel stream."""
+    """Render result for one CSAR sound, or for one stereo layer of a multi-channel stream."""
     from .formats.ctr import KIND_LABEL
     stats = {}
     try:
@@ -314,23 +362,12 @@ def render_ctr_one(archive, sound, rate, keep_audio=True, layer=None):
     return res, chans, native_rate, loop
 
 def _ctr_bank_cell(sound):
-    """Bank ids a CSAR sound references, empty when it references none."""
+    """Comma-separated bank ids referenced by a CSAR sound."""
     ids = [b for b in getattr(sound, 'bank_ids', []) if b != 0xFFFFFF]
     return ', '.join(str(b) for b in ids)
 
-def rip_ctr_folder(
-    archive,
-    folder,
-    out_root,
-    rate=32728,
-    only=None,
-    layers=None,
-    stream_mode='multiple',
-    all_groups=False,
-    progress=None,
-    should_cancel=None,
-):
-    """Rip one CSAR sound folder to WAV and manifest.csv (stream_mode: multiple, single or both)."""
+def rip_ctr_folder(archive, folder, out_root, rate=32728, only=None, layers=None, stream_mode='multiple', all_groups=False, progress=None, should_cancel=None):
+    """Summary of one CSAR sound folder written to WAV and manifest.csv, with stream mode multiple, single or both."""
     from .formats.ctr import KIND_LABEL, cstm
 
     members = archive.folders[folder]
@@ -345,7 +382,7 @@ def rip_ctr_folder(
     mode = stream_mode or 'multiple'
 
     def stream_files(sound):
-        """Files one stream produces under the chosen mode."""
+        """Number of files one stream produces in the chosen mode."""
         n = archive.stream_layers(sound) if KIND_LABEL[sound.kind] == 'strm' else 1
         if n <= 1:
             return 1
@@ -356,17 +393,15 @@ def rip_ctr_folder(
     total_files = sum(stream_files(s) for s in todo)
     written = 0
     for done, sound in enumerate(todo, 1):
-        res, chans, native_rate, loop = render_ctr_one(
-            archive, sound, rate, keep_audio=False)
+        res, chans, native_rate, loop = render_ctr_one(archive, sound, rate, keep_audio=False)
         files = 0
         if all_groups and res.status == 'error' and ' one of: ' in (res.error or ''):
-            # a bank exists in several per-group variants: write the sound once per variant
+            # o file per group variant of a bank
             labels = res.error.split(' one of: ', 1)[1].split(', ')
             previous = getattr(archive.ctx, 'prefer_group', None)
             for label in labels:
                 archive.set_prefer_group(label)
-                sub, sub_chans, sub_rate, sub_loop = render_ctr_one(
-                    archive, sound, rate, keep_audio=False)
+                sub, sub_chans, sub_rate, sub_loop = render_ctr_one(archive, sound, rate, keep_audio=False)
                 if sub.status not in ('ok', 'loop'):
                     continue
                 fn = f'{sanitize(sound.name)}__{sanitize(label)}.wav'
@@ -378,7 +413,7 @@ def rip_ctr_folder(
                 counts[sub.status] += 1
                 files += 1
                 written += 1
-                total_files += 1 # variants are discovered while ripping, keep done/total coherent
+                total_files += 1 # variants are found while ripping, so the total grows
                 if progress is not None:
                     progress(written, total_files, sub)
             archive.set_prefer_group(previous)
@@ -391,9 +426,7 @@ def rip_ctr_folder(
                     fn = sanitize(sound.name) + '.wav'
                     cstm.write_wav(os.path.join(out_dir, fn), chans, native_rate, loop)
                     peak = max((abs(x) for ch in (chans or []) for x in ch), default=0)
-                    row = manifest_row(
-                        sound.index, res, KIND_LABEL[sound.kind], _ctr_bank_cell(sound),
-                        sound.volume, peak)
+                    row = manifest_row(sound.index, res, KIND_LABEL[sound.kind], _ctr_bank_cell(sound), sound.volume, peak)
                     row[1] = f'{sound.name} ({total_layers * 2} ch)'
                     manifest.append(row)
                     counts[res.status] += 1
@@ -419,16 +452,14 @@ def rip_ctr_folder(
                 fn = sanitize(sound.name) + '.wav'
                 cstm.write_wav(os.path.join(out_dir, fn), chans, native_rate, loop)
                 peak = max((abs(x) for ch in (chans or []) for x in ch), default=0)
-                manifest.append(manifest_row(
-                    sound.index, res, KIND_LABEL[sound.kind], _ctr_bank_cell(sound),
-                    sound.volume, peak))
+                manifest.append(manifest_row(sound.index, res, KIND_LABEL[sound.kind], _ctr_bank_cell(sound), sound.volume, peak))
                 counts[res.status] += 1
                 files = 1
                 written += 1
+                if progress is not None:
+                    progress(written, total_files, res)
         if not files:
-            manifest.append(manifest_row(
-                sound.index, res, KIND_LABEL[sound.kind], _ctr_bank_cell(sound),
-                sound.volume, _peak(res)))
+            manifest.append(manifest_row(sound.index, res, KIND_LABEL[sound.kind], _ctr_bank_cell(sound), sound.volume, _peak(res)))
             counts[res.status] += 1
             if progress is not None:
                 progress(written, total_files, res)
@@ -442,11 +473,9 @@ def rip_ctr_folder(
         w.writerows(manifest)
 
     note = None
-    new_unapplied = {k: v - unapplied_before.get(k, 0)
-        for k, v in archive.unapplied.items()
-        if v > unapplied_before.get(k, 0)}
+    new_unapplied = {k: v - unapplied_before.get(k, 0) for k, v in archive.unapplied.items() if v > unapplied_before.get(k, 0)}
     if new_unapplied:
-        note = ('parsed-but-unapplied commands (fidelity caveats): , '.join('%s x%d' % kv for kv in sorted(new_unapplied.items())))
+        note = 'parsed-but-unapplied commands (fidelity caveats): ' + ', '.join('%s x%d' % kv for kv in sorted(new_unapplied.items()))
 
     return {
         'arc_id': folder,
@@ -459,7 +488,7 @@ def rip_ctr_folder(
     }
 
 def render_strm_one(sdat, stream_id, name, keep_audio=True):
-    """Render one SDAT streamed sound in memory, at its own encoded rate."""
+    """Render result for one SDAT stream, at its own encoded rate."""
     try:
         strm = sdat.stream(stream_id)
         audio = strm.decode()
@@ -476,7 +505,7 @@ def render_strm_one(sdat, stream_id, name, keep_audio=True):
     return res, audio, native_rate, loop
 
 def rip_streams(sdat, stream_ids, out_root, progress=None, should_cancel=None):
-    """Rip SDAT streamed sounds to WAV and manifest.csv, each at its native rate."""
+    """Summary of SDAT streams written to WAV and manifest.csv, each at its native rate."""
     out_dir = os.path.join(out_root, 'STRM')
     os.makedirs(out_dir, exist_ok=True)
     names = {i: n for i, n, _v in sdat.stream_list}
@@ -516,7 +545,7 @@ def rip_streams(sdat, stream_ids, out_root, progress=None, should_cancel=None):
     }
 
 def _dse_empty_reason(entry, stats):
-    """DSE sound rendered empty because the bank rejected all notes (or had none)"""
+    """Reason a DSE sound rendered empty, or an empty string."""
     if stats:
         return max(stats, key=stats.get)
     if entry.events and not any(e[1] == 'on' for e in entry.events):
@@ -524,7 +553,7 @@ def _dse_empty_reason(entry, stats):
     return ''
 
 def render_dse_one(archive, entry, rate, keep_audio=True):
-    """Render one DSE sound in memory. Streams carry their own native rate and loop information."""
+    """Render result for one DSE sound, with its own rate and loop points."""
     from .formats.dse import KIND_LABEL
     stats = {}
     try:
@@ -540,7 +569,7 @@ def render_dse_one(archive, entry, rate, keep_audio=True):
     return res, audio, out_rate, loop
 
 def rip_dse_folder(archive, folder, out_root, rate=32728, only=None, progress=None, should_cancel=None):
-    """Rip one folder of DSE sounds to WAV and manifest.csv."""
+    """Summary of one folder of DSE sounds written to WAV and manifest.csv."""
     members = archive.folders[folder]
     todo = [s for s in members if only is None or s.index in only]
     out_dir = os.path.join(out_root, sanitize(folder))
@@ -549,7 +578,7 @@ def rip_dse_folder(archive, folder, out_root, rate=32728, only=None, progress=No
     manifest = []
     counts = {'ok': 0, 'loop': 0, 'empty': 0, 'null': 0, 'error': 0}
     cancelled = False
-    seen = set() # two ROM members can share a name, keep both files
+    seen = set() # duplicate names get the entry index as suffix
     for done, entry in enumerate(todo, 1):
         res, audio, out_rate, loop = render_dse_one(archive, entry, rate, keep_audio=False)
         counts[res.status] += 1
@@ -560,8 +589,7 @@ def rip_dse_folder(archive, folder, out_root, rate=32728, only=None, progress=No
             seen.add(name)
             write_wav(os.path.join(out_dir, name + '.wav'), audio, out_rate, loop)
         peak = int(np.abs(audio.astype(np.int32)).max()) if audio is not None and len(audio) else 0
-        manifest.append(manifest_row(
-            entry.index, res, entry.kind, entry.bank_name or '', None, peak))
+        manifest.append(manifest_row(entry.index, res, entry.kind, entry.bank_name or '', None, peak))
         if progress is not None:
             progress(done, len(todo), res)
         if should_cancel is not None and should_cancel():

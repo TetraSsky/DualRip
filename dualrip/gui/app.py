@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QApplication
 from .main_window import MainWindow
 
 def _icon_path():
-    # packaged (PyInstaller) layout first, then repository layout
+    # f build first, then source tree
     if getattr(sys, '_MEIPASS', None):
         p = os.path.join(sys._MEIPASS, 'icon.ico')
         if os.path.exists(p):

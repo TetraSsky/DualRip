@@ -5,7 +5,7 @@ a = Analysis(
     ['DualRipcli.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('dualrip/engine/lle3ds/limiter.bin', 'dualrip/engine/lle3ds')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

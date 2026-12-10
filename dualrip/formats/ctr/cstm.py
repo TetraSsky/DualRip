@@ -1,4 +1,4 @@
-"""3DS BCSTM stream decode to PCM (PCM8, PCM16, DSP-ADPCM, IMA-ADPCM)."""
+"""3DS BCSTM stream decoder."""
 
 import struct
 
@@ -6,21 +6,14 @@ CSTM_MAGIC = b'CSTM'
 BOM_LE = 0xFEFF
 
 SECTION_INFO = 0x4000
-SECTION_SEEK = 0x4001
 SECTION_DATA = 0x4002
 
-REF_STREAM_INFO = 0x4100
-REF_TRACK_INFO = 0x4101
-REF_CHANNEL_INFO = 0x4102
 REF_DSP_ADPCM_INFO = 0x0300
-REF_IMA_ADPCM_INFO = 0x0301
 REF_SAMPLE_DATA = 0x1F00
-REF_TABLE = 0x0100
 
 CODEC_PCM8 = 0
 CODEC_PCM16 = 1
 CODEC_DSP_ADPCM = 2
-CODEC_IMA_ADPCM = 3
 
 CODEC_NAMES = {0: 'PCM8', 1: 'PCM16', 2: 'DSP-ADPCM', 3: 'IMA-ADPCM'}
 
@@ -47,9 +40,9 @@ class StreamInfo:
         info_off, _ = sections[SECTION_INFO]
         if data[info_off:info_off + 4] != b'INFO':
             raise ValueError('INFO magic not found')
-        base = info_off + 0x08 # reference offsets are relative to here
+        base = info_off + 0x08 # reference offsets are relative to this base
 
-        # three refs in fixed order (stream, track table, channel table), read positionally since both tables share id 0x0101
+        # refs read by position, the track and channel tables share id 0x0101
         refs = []
         for i in range(3):
             rid, _, roff = struct.unpack_from('<HHi', data, base + i * 0x08)
@@ -57,11 +50,7 @@ class StreamInfo:
         stream_ref, _track_ref, channel_ref = refs
         si = base + stream_ref
 
-        (self.codec, self.loop_flag, self.num_channels, _pad,
-         self.sample_rate, self.loop_start, self.sample_count,
-         self.num_blocks, self.block_size, self.block_samples,
-         self.last_block_size, self.last_block_samples, self.last_block_padded,
-         self.seek_size, self.seek_interval) = struct.unpack_from('<4B11I', data, si)
+        (self.codec, self.loop_flag, self.num_channels, _pad, self.sample_rate, self.loop_start, self.sample_count, self.num_blocks, self.block_size, self.block_samples, self.last_block_size, self.last_block_samples, self.last_block_padded, self.seek_size, self.seek_interval) = struct.unpack_from('<4B11I', data, si)
 
         rid, _, roff = struct.unpack_from('<HHi', data, si + 0x30)
         if rid != REF_SAMPLE_DATA:
@@ -69,7 +58,6 @@ class StreamInfo:
         data_off, _ = sections[SECTION_DATA]
         self.sample_data_off = data_off + 0x08 + roff
 
-        # Channel info table -> per-channel codec parameters
         self.channels = []
         if channel_ref >= 0:
             tbl = base + channel_ref
@@ -87,27 +75,20 @@ class StreamInfo:
         if self.codec == CODEC_DSP_ADPCM and len(self.channels) != self.num_channels:
             raise ValueError('channel info count %d != channel count %d' % (len(self.channels), self.num_channels))
 
-    def describe(self):
-        loop = ('loop %d..%d' % (self.loop_start, self.sample_count)
-        if self.loop_flag else 'no loop')
-        return ('%s, %d ch, %d Hz, %d samples (%.2fs), %s' % (CODEC_NAMES.get(self.codec, self.codec), self.num_channels, self.sample_rate, self.sample_count, self.sample_count / self.sample_rate, loop))
-
-
 class DspChannelInfo:
-    """DSP-ADPCM parameters for one channel (16 coefs + initial context)."""
+    """DSP-ADPCM parameters of one channel."""
 
     def __init__(self, data, off):
         self.coefs = struct.unpack_from('<16h', data, off)
         (self.pred_scale, self.hist1, self.hist2, self.loop_pred_scale, self.loop_hist1, self.loop_hist2, _pad) = struct.unpack_from('<H2hH2hH', data, off + 0x20)
 
-
 def decode_dsp_adpcm(raw, coefs, hist1, hist2, num_samples):
-    """Decode DSP-ADPCM bytes to a list of int16 samples."""
+    """List of int16 samples decoded from DSP-ADPCM bytes."""
     out = [0] * num_samples
     pos = 0
     n = 0
     while n < num_samples:
-        # frame: 1 header byte (scale low nibble, coef index high) + 7 data bytes = 14 samples, high nibble first
+        # 8-byte frame of 14 samples, high nibble first
         header = raw[pos]
         pos += 1
         scale = 1 << (header & 0x0F)
@@ -134,9 +115,8 @@ def decode_dsp_adpcm(raw, coefs, hist1, hist2, num_samples):
         pos += take
     return out
 
-
 def decode_cstm(data):
-    """Decode a CSTM file to (StreamInfo, per-channel int16 lists)."""
+    """StreamInfo and per-channel int16 lists of a CSTM file."""
     info = StreamInfo(data)
     nch = info.num_channels
     chans = [[] for _ in range(nch)]
@@ -163,19 +143,18 @@ def decode_cstm(data):
                 chans[ch].extend(samples)
             elif info.codec == CODEC_PCM16:
                 chans[ch].extend(struct.unpack('<%dh' % bsamples, raw[:bsamples * 2]))
-            else: # PCM8 (signed)
+            else: # PCM8, signed bytes
                 chans[ch].extend((b - 256 if b >= 128 else b) << 8 for b in raw[:bsamples])
             pos += bpad
         remaining -= bsamples
     return info, chans
 
-
 def write_wav(path, chans, rate, loop=None):
-    """Write per-channel int16 lists to a RIFF WAV, loop into a smpl chunk."""
+    """Per-channel int16 lists to a RIFF WAV file, with an optional smpl loop chunk."""
     nch = len(chans)
     nsamp = len(chans[0])
     frames = bytearray(nsamp * nch * 2)
-    # interleave channel columns byte by byte
+    # interleave channels byte by byte
     packed = [struct.pack('<%dh' % nsamp, *ch) for ch in chans]
     for ci in range(nch):
         frames[ci * 2::nch * 2] = packed[ci][0::2]

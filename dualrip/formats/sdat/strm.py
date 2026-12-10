@@ -1,4 +1,4 @@
-"""STRM streamed-audio parsing and decode (the SDAT's streamed sound section)"""
+"""Parsing and decoding of STRM streamed audio."""
 
 import struct
 import numpy as np
@@ -14,17 +14,16 @@ WAVE_ADPCM = 2
 
 CODEC_NAMES = {WAVE_PCM8: 'PCM8', WAVE_PCM16: 'PCM16', WAVE_ADPCM: 'IMA-ADPCM'}
 
-# HEAD at 0x10, its fields at 0x18; data always starts 0x68
+# HEAD at 0x10, fields at 0x18, sample data at 0x68
 HEAD_OFF = 0x10
 FIELDS_OFF = 0x18
 DATA_START = 0x68
 
-# ADPCM block carries a 4-byte predictor preamble before its nibbles
+# IMA-ADPCM block starts with a 4-byte predictor preamble
 ADPCM_PREAMBLE = 4
 
-
 class Strm:
-    """One STRM streamed sound: header fields plus its per-channel blocks."""
+    """One STRM stream with header fields and per-channel blocks."""
 
     __slots__ = (
         'wave_type', 'loop', 'channels', 'sample_rate', 'time', 'loop_start',
@@ -53,7 +52,7 @@ class Strm:
         size = struct.unpack_from('<I', data, body + 4)[0]
         raw = data[body + 8:body + size]
 
-        # holds the whole stream when the game stores it unsplit
+        # u ADPCM stream: each block is read with its preamble
         one_block = self.num_blocks == 1 and self.wave_type == WAVE_ADPCM
         self._blocks = [[] for _ in range(self.channels)]
         pos = 0
@@ -64,7 +63,7 @@ class Strm:
             for ch in range(self.channels):
                 self._blocks[ch].append(raw[pos:pos + n])
                 pos += n
-            pos += -pos % 4
+            pos += -pos % 4 # blocks are 4-byte aligned
 
     @property
     def codec_name(self):
@@ -74,19 +73,18 @@ class Strm:
         return self.num_samples / self.sample_rate if self.sample_rate else 0.0
 
     def loop_points(self):
-        """(start, end) loop points in samples, or None when the stream doesn't loop."""
+        """Loop start and end in samples, or None when the stream does not loop."""
         return (self.loop_start, self.num_samples) if self.loop else None
 
     def decode(self):
-        """Decode to a (num_samples, channels) int16 array."""
+        """Decoded (num_samples, channels) int16 array."""
         out = np.empty((self.num_samples, self.channels), dtype=np.int16)
         for ch, blocks in enumerate(self._blocks):
             out[:, ch] = _decode_channel(blocks, self.wave_type, self.num_samples)
         return out
 
-
 def _decode_channel(blocks, wave_type, num_samples):
-    """One channel's blocks to int16, trimmed to the authoritative sample count."""
+    """Channel blocks decoded to int16, trimmed to num_samples."""
     parts = []
     total = 0
     for blk in blocks:
@@ -109,8 +107,7 @@ def _decode_channel(blocks, wave_type, num_samples):
         chan = np.pad(chan, (0, num_samples - len(chan)))
     return chan[:num_samples]
 
-
 def decode(data):
-    """Decode STRM bytes to (sample_rate, (n, channels) int16 array, loop)."""
+    """Sample rate, int16 samples and loop points decoded from STRM bytes."""
     strm = Strm(data)
     return strm.sample_rate, strm.decode(), strm.loop_points()

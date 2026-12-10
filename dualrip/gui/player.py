@@ -15,10 +15,10 @@ from PySide6.QtWidgets import (
 )
 from . import audio
 
-POLL_MS = 40 # playhead refresh period
+POLL_MS = 40
 
 class SeekSlider(QSlider):
-    """Slider with click-to-seek + buffered-progress band underneath."""
+    """Slider with a buffered range band and click-to-seek."""
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -36,8 +36,7 @@ class SeekSlider(QSlider):
             return
         opt = QStyleOptionSlider()
         self.initStyleOption(opt)
-        groove = self.style().subControlRect(
-            QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
         color = self.palette().highlight().color()
         color.setAlpha(90)
         painter = QPainter(self)
@@ -48,22 +47,19 @@ class SeekSlider(QSlider):
         if event.button() == Qt.LeftButton:
             opt = QStyleOptionSlider()
             self.initStyleOption(opt)
-            groove = self.style().subControlRect(
-                QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
-            handle = self.style().subControlRect(
-                QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+            groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+            handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
             span = groove.width() - handle.width()
             x = event.position().x() - groove.x() - handle.width() / 2
             if span > 0:
-                value = QStyle.sliderValueFromPosition(
-                    self.minimum(), self.maximum(), round(x), span)
+                value = QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), round(x), span)
                 self.setValue(value)
         super().mousePressEvent(event)
 
 class PlayerBar(QFrame):
     """Play/pause/stop bar with a seek slider."""
-    play_clicked = Signal() # the main window decides what to (re)render
-    loaded_changed = Signal(object) # cache key of loaded track
+    play_clicked = Signal() # t main window decides what to render
+    loaded_changed = Signal(object) # e the cache key of the loaded track
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -80,7 +76,7 @@ class PlayerBar(QFrame):
         self.slider.sliderMoved.connect(self._drag_moved)
         top.addWidget(self.slider, 1)
         self.chk_loop = QCheckBox('Loop', self)
-        self.chk_loop.setToolTip("Loop playback; uses the sound's own loop points when it has some, otherwise the whole sound.")
+        self.chk_loop.setToolTip("Loop playback on the sound's own loop points when it has some, otherwise the whole sound.")
         self.chk_loop.toggled.connect(audio.set_loop)
         top.addWidget(self.chk_loop)
 
@@ -108,10 +104,7 @@ class PlayerBar(QFrame):
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(int(audio.volume() * 100))
         self.vol_slider.setFixedWidth(100)
-        self.vol_slider.valueChanged.connect(lambda v: (
-            audio.set_volume(v / 100.0),
-            self.vol_lbl.setText(f'{v}%'),
-        ))
+        self.vol_slider.valueChanged.connect(lambda v: (audio.set_volume(v / 100.0), self.vol_lbl.setText(f'{v}%')))
         self.vol_lbl = QLabel('100%', self)
         self.vol_lbl.setFixedWidth(36)
         self.vol_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -128,7 +121,7 @@ class PlayerBar(QFrame):
         self._timer.timeout.connect(self._poll)
 
         if not audio.available():
-            self.setToolTip('sounddevice is not installed; playback disabled')
+            self.setToolTip('sounddevice is not installed, playback disabled')
 
     @property
     def loaded_key(self):
@@ -154,17 +147,8 @@ class PlayerBar(QFrame):
         self._poll()
         return True
 
-    def begin_stream(self, key, rate):
-        """Arm the bar for a streaming render."""
-        self._set_loaded_key(key)
-        self._rate = rate
-        self.slider.setRange(0, 0)
-        self.slider.set_buffered_fraction(0.0)
-        self._timer.start()
-        self._poll()
-
     def begin_live(self, key, rate):
-        """Arm the bar for a live (ring) music render."""
+        """Prepares the bar for a live music render."""
         self._set_loaded_key(key)
         self._rate = rate
         self.slider.setRange(0, 0)
@@ -182,7 +166,7 @@ class PlayerBar(QFrame):
         self.slider.setRange(0, 0)
         self.lbl_time.setText('-')
 
-    def setEnabled(self, enabled): # noqa: N802 (Qt override)
+    def setEnabled(self, enabled): # noqa: N802 Qt override
         super().setEnabled(enabled and audio.available())
 
     def _fmt(self, frames):
@@ -196,8 +180,7 @@ class PlayerBar(QFrame):
         pos = audio.position()
         final = audio.is_final()
         self.slider.setRange(0, max(total - 1, 0))
-        self.slider.set_buffered_fraction(
-            1.0 if final or not total else buffered / total)
+        self.slider.set_buffered_fraction(1.0 if final or not total else buffered / total)
         if not self._dragging:
             self.slider.setValue(pos)
             if not total:
@@ -212,8 +195,7 @@ class PlayerBar(QFrame):
         self._dragging = True
 
     def _drag_moved(self, value):
-        self.lbl_time.setText(
-            f'{self._fmt(value)} / {self._fmt(audio.duration())} s')
+        self.lbl_time.setText(f'{self._fmt(value)} / {self._fmt(audio.duration())} s')
 
     def _drag_finished(self):
         self._dragging = False

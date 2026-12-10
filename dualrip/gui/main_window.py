@@ -1,4 +1,4 @@
-"""Main window: archive explorer, details, preview, export."""
+"""Main window with the archive browser, details, preview and export."""
 
 import os
 from collections import OrderedDict
@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTreeWidget,
@@ -51,7 +53,7 @@ from .workers import DSE_RATE, CtrLiveWorker, CtrPreviewWorker, DseLiveWorker, D
 CACHE_SIZE = 48
 CACHE_MAX_BYTES = 256 * 1024 * 1024
 
-# DSE collection folders: panel type and count noun
+# p title and count noun per DSE collection type
 DSE_COLLECTION_TITLE = {
     'SEQ': 'Music sequence collection',
     'SFX': 'Sound effect collection',
@@ -59,14 +61,13 @@ DSE_COLLECTION_TITLE = {
 }
 DSE_COLLECTION_NOUN = {'SEQ': 'sequences', 'SFX': 'effects', 'STRM': 'streams'}
 
-# CSAR sound kinds: noun used when a sound belongs to no sound set
+# n per CSAR sound kind, used for sounds outside any sound set
 CTR_SOUND_NOUN = {'seq': 'sequence', 'wsd': 'wave', 'strm': 'stream'}
 
 def unused_suffix(count):
-    """Tree text suffix counting slots without data, empty when there are none."""
+    """Returns the tree text suffix counting unused slots, empty when there are none."""
     return f', {count} unused' if count else ''
 
-# --- layout constants ---
 FORM_HSPACING = 32
 SPLITTER_LEFT = 580
 SPLITTER_RIGHT = 440
@@ -76,14 +77,99 @@ STATUSBAR_MSG_LEFT = 6
 RECENT_MAX = 8
 
 # NDS: 'sdat' | 'cat' | 'seqcat' | 'arc' | 'entry' | 'seq' | 'bank' | 'war'
-# 3DS: 'csar' | 'carc'| 'centry' | 'cstrmlayer' | 'cstrmcat' | 'cbank' | 'cwarv'
+# 3DS: 'csar' | 'carc' | 'centry' | 'cstrmlayer' | 'cstrmcat' | 'cbank' | 'cwarv'
 ROLE_KIND = Qt.UserRole
 ROLE_ARC = Qt.UserRole + 1
 ROLE_INDEX = Qt.UserRole + 2
-ROLE_SDAT = Qt.UserRole + 3 # sdat_key on every item, identifies owning SdatFile
+ROLE_SDAT = Qt.UserRole + 3 # k of the owning SdatFile, set on every item
 ROLE_KFILTER = Qt.UserRole + 4
-ROLE_LAYER = Qt.UserRole + 5 # stereo layer index on a stream layer item
+ROLE_LAYER = Qt.UserRole + 5 # s layer index, set on stream layer items
 
+# d panel rows as (attribute key, label), in display order
+INFO_ROWS = (
+    ('name', 'Name'),
+    ('kind', 'Type'),
+    ('where', 'Location'),
+    ('bank', 'Bank'),
+    ('format', 'Format'),
+    ('volume', 'Entry volume'),
+    ('duration', 'Duration'),
+    ('loop', 'Loop'),
+    ('status', 'Status'),
+)
+# m number of banks one CSEQ references
+MAX_BANK_PANELS = 4
+
+class InfoPanel(QFrame):
+    """Framed form of the details rows with selectable values."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.StyledPanel)
+        form = QFormLayout(self)
+        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        form.setHorizontalSpacing(FORM_HSPACING)
+        self.labels = {}
+        for key, title in INFO_ROWS:
+            lbl = QLabel('-')
+            lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            if key == 'bank':
+                # l bank names wrap across the full field width
+                lbl.setWordWrap(True)
+                lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            self.labels[key] = lbl
+            form.addRow(title, lbl)
+
+    def set(self, key, text):
+        self.labels[key].setText(text)
+
+    def clear(self):
+        for lbl in self.labels.values():
+            lbl.setText('-')
+
+class FitScrollArea(QScrollArea):
+    """Vertical scroll area that sizes itself to its content height."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.viewport().setBackgroundRole(QPalette.Window)
+        self.viewport().installEventFilter(self)
+
+    def content_height(self):
+        """Returns the content height at the current viewport width."""
+        w = self.widget()
+        width = self.viewport().width()
+        h = w.heightForWidth(width) if w.hasHeightForWidth() and width > 0 else -1
+        return h if h > 0 else w.sizeHint().height()
+
+    def fit(self):
+        """Updates the scroll range and preferred height after content changes."""
+        w = self.widget()
+        if w is not None:
+            # b are invalidated first, which forces wrapped heights to be recomputed
+            for block in w.findChildren(InfoPanel):
+                block.layout().invalidate()
+                block.updateGeometry()
+            w.layout().invalidate()
+            w.setMinimumHeight(0)
+            w.setMinimumHeight(self.content_height())
+            self.updateGeometry()
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self.widget() is not None:
+            hint.setHeight(self.content_height() + 2 * self.frameWidth())
+        return hint
+
+    def eventFilter(self, obj, event):
+        # A visible scroll bar narrows the viewport, which changes wrapped label heights
+        if obj is self.viewport() and event.type() == QEvent.Resize and event.oldSize().width() != event.size().width():
+            self.fit()
+        return super().eventFilter(obj, event)
 
 class MainWindow(QMainWindow):
     def __init__(self, icon_path=None):
@@ -96,10 +182,10 @@ class MainWindow(QMainWindow):
 
         # _sdats: OrderedDict[key, (label, SdatFile | CtrArchive)]
         self._sdats = OrderedDict()
-        self._sdat_path = None # display label for title bar / status
+        self._sdat_path = None # d label for the title bar and status bar
         self.settings = load_settings()
-        self._resolvers = {} # (sdat_key, arc_id) -> BankResolver
-        self._cache = OrderedDict() # (gen, sdat_key, arc_id, index, rate) -> RenderResult
+        self._resolvers = {} # m (sdat_key, arc_id) to a BankResolver
+        self._cache = OrderedDict() # m (gen, sdat_key, arc_id, index, rate) to a RenderResult
         self._preview_worker = None
         self._preview_key = None
         self._playing_item = None
@@ -122,17 +208,13 @@ class MainWindow(QMainWindow):
         dev = self._media_devices.defaultAudioOutput()
         audio.recheck_device(None if dev.isNull() else bytes(dev.id()))
 
-    # -- backward-compat accessors for single-SDAT code paths --
+    # a for the first loaded file
     @property
     def sdat(self):
-        """First/only SdatFile (None when nothing is loaded)."""
+        """Returns the first SdatFile, or None when nothing is loaded."""
         if self._sdats:
             return next(iter(self._sdats.values()))[1]
         return None
-
-    @property
-    def sdat_path(self):
-        return self._sdat_path
 
     def _build_menu(self):
         m_file = self.menuBar().addMenu('&File')
@@ -143,7 +225,7 @@ class MainWindow(QMainWindow):
         self.menu_file = m_file
         self.menu_recent = m_file.addMenu('Open &Recent')
         self.menu_recent.aboutToShow.connect(self._populate_recent_menu)
-        # grey the submenu out when the list is empty, decided as File opens
+        # r submenu state is updated each time the File menu opens
         m_file.aboutToShow.connect(self._update_recent_enabled)
         self.act_close_sdat = QAction('&Close file', self)
         self.act_close_sdat.setShortcut('Ctrl+W')
@@ -183,7 +265,7 @@ class MainWindow(QMainWindow):
         self.splitter = splitter
         self._last_right_size = SPLITTER_RIGHT
 
-        # left: filter + tree
+        # l pane with the filter and the tree
         left = QWidget(splitter)
         self._left_panel = left
         left.installEventFilter(self)
@@ -205,10 +287,7 @@ class MainWindow(QMainWindow):
         self.tree.itemActivated.connect(lambda *_: self.play_selected())
         self.tree.installEventFilter(self)
 
-        self.empty_placeholder = QLabel(
-            'Open a .sdat, .nds NDS ROM | .bcsar, .cia/.3ds 3DS ROM to get started\n'
-            '(File > Open File, Ctrl+O or drag & drop a file)'
-        )
+        self.empty_placeholder = QLabel('Open a .sdat, .nds NDS ROM | .bcsar, .cia/.3ds 3DS ROM to get started\n' '(File > Open File, Ctrl+O or drag & drop a file)')
         self.empty_placeholder.setAlignment(Qt.AlignCenter)
         self.empty_placeholder.setWordWrap(True)
         self.empty_placeholder.setForegroundRole(QPalette.PlaceholderText)
@@ -218,45 +297,28 @@ class MainWindow(QMainWindow):
         self.tree_stack.addWidget(self.empty_placeholder)
         lv.addWidget(self.tree_stack)
 
-        # right: details + actions
+        # r pane with the details and the export actions
         right = QWidget(splitter)
         rv = QVBoxLayout(right)
         rv.setContentsMargins(3, 6, 6, 6)
 
-        form_frame = QFrame(right)
-        form_frame.setFrameShape(QFrame.StyledPanel)
-        form = QFormLayout(form_frame)
-        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
-        form.setHorizontalSpacing(FORM_HSPACING)
-        self.lbl_name = QLabel('-')
-        self.lbl_name.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_kind = QLabel('-')
-        self.lbl_kind.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_where = QLabel('-')
-        self.lbl_where.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_bank = QLabel('-')
-        self.lbl_bank.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_bank.setWordWrap(True)
-        self.lbl_format = QLabel('-')
-        self.lbl_format.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_volume = QLabel('-')
-        self.lbl_volume.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_duration = QLabel('-')
-        self.lbl_duration.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_loop = QLabel('-')
-        self.lbl_loop.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_status = QLabel('-')
-        self.lbl_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        form.addRow('Name', self.lbl_name)
-        form.addRow('Type', self.lbl_kind)
-        form.addRow('Location', self.lbl_where)
-        form.addRow('Bank', self.lbl_bank)
-        form.addRow('Format', self.lbl_format)
-        form.addRow('Entry volume', self.lbl_volume)
-        form.addRow('Duration', self.lbl_duration)
-        form.addRow('Loop', self.lbl_loop)
-        form.addRow('Status', self.lbl_status)
-        rv.addWidget(form_frame)
+        # d of the selected item, followed by the banks a sequence uses
+        self.info_scroll = FitScrollArea(right)
+        details = QWidget(self.info_scroll)
+        dv = QVBoxLayout(details)
+        dv.setContentsMargins(0, 0, 0, 0)
+        self.info = InfoPanel(details)
+        dv.addWidget(self.info)
+        for key, _title in INFO_ROWS:
+            setattr(self, f'lbl_{key}', self.info.labels[key])
+        self.bank_panels = []
+        for _ in range(MAX_BANK_PANELS):
+            panel = InfoPanel(details)
+            panel.hide()
+            dv.addWidget(panel)
+            self.bank_panels.append(panel)
+        self.info_scroll.setWidget(details)
+        rv.addWidget(self.info_scroll)
 
         self.player = PlayerBar(right)
         self.player.play_clicked.connect(self._on_play_clicked)
@@ -265,11 +327,7 @@ class MainWindow(QMainWindow):
         rv.addWidget(self.player)
         rv.addStretch(1)
 
-        note = QLabel(
-            'Raw export: steady-state loop (2 passes), native silences, full releases.\n'
-            'Loop points go to manifest.csv and into a  smpl chunk in the WAV.\n'
-            'Ctrl/Shift-click to select several sound effects, archives or music sequences.'
-        )
+        note = QLabel('Raw export: loop cut once the sound repeats, native silences, full releases.\n' 'Loop points go to manifest.csv and into a  smpl chunk in the WAV.\n' 'Ctrl/Shift-click to select several sound effects, archives or music sequences.')
         note.setWordWrap(True)
         note.setForegroundRole(QPalette.PlaceholderText)
         rv.addWidget(note)
@@ -306,15 +364,7 @@ class MainWindow(QMainWindow):
         self._render_status.hide()
 
     def _set_loaded(self, loaded):
-        for w in (
-            self.act_export_sel,
-            self.act_export_all,
-            self.act_close_sdat,
-            self.player,
-            self.btn_export_sel,
-            self.btn_export_all,
-            self.filter_edit,
-        ):
+        for w in (self.act_export_sel, self.act_export_all, self.act_close_sdat, self.player, self.btn_export_sel, self.btn_export_all, self.filter_edit):
             w.setEnabled(loaded)
         self.tree_stack.setCurrentWidget(self.tree if loaded else self.empty_placeholder)
 
@@ -329,18 +379,13 @@ class MainWindow(QMainWindow):
             self.splitter.setSizes([max(total - right, 100), right])
 
     def open_sdat(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, 'Open SDAT, NDS ROM or 3DS ROM', '',
-            'Audio files (*.sdat *.nds *.cia *.3ds *.bcsar);;'
-            'SDAT files (*.sdat);;NDS ROMs (*.nds);;'
-            '3DS ROMs (*.cia *.3ds);;CSAR archives (*.bcsar);;All files (*)'
-        )
+        path, _ = QFileDialog.getOpenFileName(self, 'Open SDAT, NDS ROM or 3DS ROM', '', 'Audio files (*.sdat *.nds *.cia *.3ds *.bcsar);;' 'SDAT files (*.sdat);;NDS ROMs (*.nds);;' '3DS ROMs (*.cia *.3ds);;CSAR archives (*.bcsar);;All files (*)')
         if not path:
             return
         self._open_path(path)
 
     def _open_path(self, path, preset=None):
-        """Open a .sdat/.nds/.cia/.3ds/.bcsar by path."""
+        """Opens a file by path, dispatching on its extension."""
         try:
             QApplication.setOverrideCursor(Qt.WaitCursor)
             self._cancel_preview()
@@ -361,8 +406,6 @@ class MainWindow(QMainWindow):
         self._set_loaded(True)
         self._update_status_and_title()
 
-    # -- recent files -----------------------------------------------------------
-
     def _remember_recent(self, path, sdat_indices):
         path = os.path.abspath(path)
         entries = [e for e in load_recent_files() if os.path.normcase(e['path']) != os.path.normcase(path)]
@@ -371,7 +414,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _recent_label(path):
-        """Compact display path."""
+        """Returns the display path with the home directory shortened to ~."""
         home = os.path.expanduser('~')
         if os.path.normcase(path).startswith(os.path.normcase(home)):
             path = '~' + path[len(home):]
@@ -395,16 +438,13 @@ class MainWindow(QMainWindow):
     def _open_recent(self, entry):
         if not os.path.exists(entry['path']):
             QMessageBox.warning(self, 'DualRip', f'File not found:\n{entry["path"]}')
-            entries = [e for e in load_recent_files()
-                       if os.path.normcase(e['path']) != os.path.normcase(entry['path'])]
+            entries = [e for e in load_recent_files() if os.path.normcase(e['path']) != os.path.normcase(entry['path'])]
             save_recent_files(entries)
             return
         self._open_path(entry['path'], preset=entry.get('sdats'))
 
-    # -- drag & drop -----------------------------------------------------------
-
     def _drag_path(self, event):
-        """Single local .sdat/.nds path from a drag, or None if not droppable."""
+        """Returns the path of a single dropped local file, or None."""
         if self._sdats:
             return None
         urls = event.mimeData().urls()
@@ -444,7 +484,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, lambda: self._open_path(path))
 
     def _open_sdat_file(self, path):
-        """Open a plain .sdat file."""
+        """Opens an SDAT file."""
         self._clear_all()
         sdat = SdatFile(path)
         self._sdats['0'] = (os.path.basename(path), sdat)
@@ -454,7 +494,7 @@ class MainWindow(QMainWindow):
         self._remember_recent(path, None)
 
     def _open_nds(self, path, preset=None):
-        """Open a .nds ROM: its SDAT audio, or DSE audio if it has none."""
+        """Opens an NDS ROM, using its SDAT audio or its DSE audio."""
         try:
             sdats = find_sdats_in_rom(path)
         except ValueError:
@@ -477,7 +517,7 @@ class MainWindow(QMainWindow):
         for i, s in enumerate(chosen):
             key = str(i)
             label = f'{rom_name} [SDAT #{s["index"]}]'
-            sdat = SdatFile.from_bytes(s['data'], label=label)
+            sdat = SdatFile.from_bytes(s['data'], label=label, program=s['program'])
             self._sdats[key] = (label, sdat)
         self._sdat_path = rom_name
         self._generation += 1
@@ -485,7 +525,7 @@ class MainWindow(QMainWindow):
         self._remember_recent(path, [s['index'] for s in chosen])
 
     def _open_ctr_rom(self, path, preset=None):
-        """Open a .cia/.3ds ROM and extract its CSAR archive(s)."""
+        """Opens a 3DS ROM and loads its CSAR archives."""
         archives = open_ctr_rom(path, boot9=load_settings()['boot9'] or None)
         chosen = None
         if preset:
@@ -511,7 +551,7 @@ class MainWindow(QMainWindow):
         self._remember_recent(path, [archives.index(a) for a in chosen])
 
     def _open_bcsar_file(self, path):
-        """Open a loose .bcsar."""
+        """Opens a standalone BCSAR file."""
         arch = open_bcsar(path)
         group = load_settings()['group']
         if group:
@@ -524,7 +564,7 @@ class MainWindow(QMainWindow):
         self._remember_recent(path, None)
 
     def _open_dse_rom(self, path):
-        """Open a .nds ROM's embedded DSE audio."""
+        """Opens the DSE audio embedded in an NDS ROM."""
         arch = open_dse_rom(path)
         if not arch.sounds:
             raise ValueError('no SDAT or DSE audio found in this ROM')
@@ -542,23 +582,14 @@ class MainWindow(QMainWindow):
         self.player.clear()
         self._item_index = {}
         self.filter_edit.clear()
-        for lbl in (
-            self.lbl_name,
-            self.lbl_kind,
-            self.lbl_where,
-            self.lbl_bank,
-            self.lbl_volume,
-            self.lbl_duration,
-            self.lbl_loop,
-            self.lbl_status,
-        ):
-            lbl.setText('-')
+        self.info.clear()
+        self._show_bank_panels([])
         self.player.setVisible(False)
 
     def _pick_sdats_from_rom(self, rom_path, sdats):
-        """Show a dialog listing all SDATs for multi-selection."""
+        """Shows a dialog listing the SDATs and returns the selected ones, or None."""
         dlg = QDialog(self)
-        dlg.setWindowTitle(f'Select SDAT(s) — {os.path.basename(rom_path)}')
+        dlg.setWindowTitle(f'Select SDAT(s) - {os.path.basename(rom_path)}')
         dlg.resize(680, 440)
         layout = QVBoxLayout(dlg)
         layout.addWidget(QLabel(f'This ROM contains <b>{len(sdats)} SDAT files</b>.<br>Select one or more (Ctrl/Shift-click) to open:'))
@@ -566,7 +597,7 @@ class MainWindow(QMainWindow):
         lst.setSelectionMode(QAbstractItemView.ExtendedSelection)
         for s in sdats:
             size_kb = s['size'] / 1024
-            text = (f'SDAT #{s["index"]:>3d}  —  {size_kb:>6.0f} KB  |  {s["seqarcs"]:>2d} SSAR, {s["sseqs"]:>2d} SSEQ, {s["banks"]:>2d} banks, {s["swars"]:>2d} SWAR')
+            text = (f'SDAT #{s["index"]:>3d} - {size_kb:>6.0f} KB | {s["seqarcs"]:>2d} SSAR, {s["sseqs"]:>2d} SSEQ, {s["strms"]:>2d} STRM, {s["banks"]:>2d} banks, {s["swars"]:>2d} SWAR')
             item = QListWidgetItem(text)
             item.setData(Qt.UserRole, s)
             lst.addItem(item)
@@ -579,14 +610,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(buttons)
         if dlg.exec() != QDialog.Accepted:
             return None
-        return [lst.item(i).data(Qt.UserRole)
-            for i in range(lst.count())
-            if lst.item(i).isSelected()]
+        return [lst.item(i).data(Qt.UserRole) for i in range(lst.count()) if lst.item(i).isSelected()]
 
     def _pick_csars_from_rom(self, rom_path, archives):
-        """Show a dialog listing all CSAR sound archives."""
+        """Shows a dialog listing the CSAR archives and returns the selected ones, or None."""
         dlg = QDialog(self)
-        dlg.setWindowTitle(f'Select CSAR(s) — {os.path.basename(rom_path)}')
+        dlg.setWindowTitle(f'Select CSAR(s) - {os.path.basename(rom_path)}')
         dlg.resize(680, 440)
         layout = QVBoxLayout(dlg)
         layout.addWidget(QLabel(f'This ROM contains <b>{len(archives)} CSAR sound archives</b>.<br>Select one or more (Ctrl/Shift-click) to open:'))
@@ -607,9 +636,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(buttons)
         if dlg.exec() != QDialog.Accepted:
             return None
-        return [lst.item(i).data(Qt.UserRole)
-            for i in range(lst.count())
-            if lst.item(i).isSelected()]
+        return [lst.item(i).data(Qt.UserRole) for i in range(lst.count()) if lst.item(i).isSelected()]
 
     def _close_sdat(self):
         self._cancel_preview()
@@ -621,8 +648,6 @@ class MainWindow(QMainWindow):
         self._set_loaded(False)
         self.setWindowTitle('DualRip')
         self.statusBar().clearMessage()
-
-    # -- tree population -----------------------------------------------------
 
     def _fill_tree(self):
         self.tree.clear()
@@ -658,7 +683,6 @@ class MainWindow(QMainWindow):
             def _set_sdat(item):
                 item.setData(0, ROLE_SDAT, sdat_key)
 
-            # --- Sequence Archives (SSAR) ---
             cat_arcs = QTreeWidgetItem(['Sequence Archives (SSAR)', '', f'{n_arcs}'])
             cat_arcs.setData(0, ROLE_KIND, 'cat')
             _set_sdat(cat_arcs)
@@ -690,7 +714,6 @@ class MainWindow(QMainWindow):
                 cat_arcs.addChild(top)
             sdat_root.addChild(cat_arcs)
 
-            # --- Sequences (SSEQ) ---
             seqs = sdat.sequence_list
             cat_seq = QTreeWidgetItem(['Sequences (SSEQ)', '', f'{len(seqs)}'])
             cat_seq.setData(0, ROLE_KIND, 'seqcat')
@@ -709,7 +732,6 @@ class MainWindow(QMainWindow):
                 cat_seq.addChild(it)
             sdat_root.addChild(cat_seq)
 
-            # --- Streams (STRM) ---
             streams = sdat.stream_list
             if streams:
                 cat_strm = QTreeWidgetItem(['Streams (STRM)', '', f'{len(streams)}'])
@@ -724,7 +746,6 @@ class MainWindow(QMainWindow):
                     cat_strm.addChild(it)
                 sdat_root.addChild(cat_strm)
 
-            # --- Banks (SBNK) ---
             banks = sdat.bank_list
             cat_bank = QTreeWidgetItem(['Banks (SBNK)', '', f'{len(banks)}'])
             cat_bank.setData(0, ROLE_KIND, 'cat')
@@ -741,7 +762,6 @@ class MainWindow(QMainWindow):
                 cat_bank.addChild(it)
             sdat_root.addChild(cat_bank)
 
-            # --- Wave Archives (SWAR) ---
             wars = sdat.wave_archive_list
             cat_war = QTreeWidgetItem(['Wave Archives (SWAR)', '', f'{len(wars)}'])
             cat_war.setData(0, ROLE_KIND, 'cat')
@@ -759,7 +779,7 @@ class MainWindow(QMainWindow):
                 sdat_root.setExpanded(True)
 
     def _fill_tree_ctr(self, sdat_key, label, arch, single):
-        """3DS CSAR tree, laid out like the DS SDAT tree."""
+        """Builds the tree of one 3DS CSAR archive."""
         root = QTreeWidgetItem([label, '', ''])
         root.setData(0, ROLE_KIND, 'csar')
         root.setData(0, ROLE_SDAT, sdat_key)
@@ -773,7 +793,7 @@ class MainWindow(QMainWindow):
             it.setData(0, ROLE_SDAT, sdat_key)
             self._item_index[(sdat_key, 'ctr', s.index)] = it
             parent.addChild(it)
-            # a multi-channel stream holds one stereo layer per channel pair
+            # m-channel streams hold one stereo layer per channel pair
             try:
                 layers = arch.stream_layers(s) if arch.kind_label(s) == 'strm' else 1
             except (LookupError, ValueError):
@@ -789,7 +809,7 @@ class MainWindow(QMainWindow):
                 it.addChild(child)
 
         def bank_info(s):
-            """Info text for a CSEQ's bank references."""
+            """Returns the info text for the bank references of a CSEQ."""
             banks = [b for b in s.bank_ids if b != 0xFFFFFF]
             if not banks:
                 return ''
@@ -798,22 +818,18 @@ class MainWindow(QMainWindow):
             return 'banks ' + ', '.join(str(b) for b in banks)
 
         def add_kind_category(title, kfilter):
-            """Sequence Sounds / Wave Sounds: 'carc' sub-folders per sound
-            set, restricted to sounds of one kind (mirrors SSAR)."""
-            groups = [(folder, [s for s in members if s.kind == kfilter])
-                      for folder, members in arch.folders.items() if folder != 'STRM']
+            """Adds a category of one sound kind to the root and returns its set count."""
+            groups = [(folder, [s for s in members if s.kind == kfilter]) for folder, members in arch.folders.items() if folder != 'STRM']
             groups = [(f, m) for f, m in groups if m]
             if not groups:
                 return 0
-            # blank category header
             cat = QTreeWidgetItem([title, '', f'{len(groups)}'])
             cat.setData(0, ROLE_KIND, 'cat')
             cat.setData(0, ROLE_SDAT, sdat_key)
             for folder, members in groups:
                 idx, setname = self._ctr_folder_parts(arch, folder)
                 unused = arch.count_unused(members) if kfilter == 'sequence' else 0
-                top = QTreeWidgetItem([setname, '' if idx is None else f'{idx:03d}',
-                                       f'{len(members)} entries' + unused_suffix(unused)])
+                top = QTreeWidgetItem([setname, '' if idx is None else f'{idx:03d}', f'{len(members)} entries' + unused_suffix(unused)])
                 top.setData(0, ROLE_KIND, 'carc')
                 top.setData(0, ROLE_ARC, folder)
                 top.setData(0, ROLE_KFILTER, kfilter)
@@ -834,7 +850,7 @@ class MainWindow(QMainWindow):
             cat_strm.setData(0, ROLE_ARC, 'STRM')
             cat_strm.setData(0, ROLE_SDAT, sdat_key)
             if arch.csar is None:
-                # loose RomFS streams keep one flat folder, sorted by directory then name
+                # l RomFS streams share one flat folder, sorted by directory and name
                 for s in sorted(streams, key=lambda x: (arch.stream_dir(x.index), x.name)):
                     add_centry(cat_strm, 'STRM', s, arch.stream_dir(s.index).lstrip('/'))
             else:
@@ -843,14 +859,14 @@ class MainWindow(QMainWindow):
             root.addChild(cat_strm)
 
         def war_info(i):
-            """Wave count for a CWAR, blank when unresolved."""
+            """Returns the wave count of a CWAR, or an empty string when unresolved."""
             try:
                 return f'{arch.war_wave_count(i)} waves'
             except (LookupError, ValueError):
                 return ''
 
         def bank_info_wars(i):
-            """Info text for a bank's wave archives."""
+            """Returns the info text for the wave archives of a bank."""
             wars = self._ctr_bank_wars(arch, i)
             if not wars:
                 return ''
@@ -901,7 +917,7 @@ class MainWindow(QMainWindow):
             root.setExpanded(True)
 
     def _fill_tree_dse(self, sdat_key, label, arch, single):
-        """DSE folder tree, laid out type-first like the DS SDAT tree."""
+        """Builds the tree of one DSE archive, grouped by sound type."""
         root = QTreeWidgetItem([label, '', ''])
         root.setData(0, ROLE_KIND, 'dse')
         root.setData(0, ROLE_SDAT, sdat_key)
@@ -917,7 +933,7 @@ class MainWindow(QMainWindow):
             cat.setData(0, ROLE_ARC, folder)
             cat.setData(0, ROLE_SDAT, sdat_key)
             if unused:
-                # this category holds the entries itself, so its count carries the suffix
+                # t category row itself carries the unused count
                 cat.setText(2, f'{len(members)}' + unused_suffix(unused))
             for s in members:
                 detail = '' if s.kind == 'stream' else f'bank {s.bank_name}'
@@ -1035,10 +1051,8 @@ class MainWindow(QMainWindow):
         else:
             self._update_status_and_title()
 
-    # -- selection & details helpers -----------------------------------------
-
     def _sdat_for(self, it):
-        """Return the SdatFile that owns this tree item, or None."""
+        """Returns the SdatFile that owns the tree item, or None."""
         key = it.data(0, ROLE_SDAT)
         if key is not None and key in self._sdats:
             return self._sdats[key][1]
@@ -1048,7 +1062,7 @@ class MainWindow(QMainWindow):
         return it.data(0, ROLE_SDAT)
 
     def _current_playable(self):
-        """(sdat, sdat_key, seqarc, entry) for the current item, or Nones."""
+        """Returns (sdat, sdat_key, seqarc, entry) for the current item, or four Nones."""
         it = self.tree.currentItem()
         if it is None or not self._sdats:
             return None, None, None, None
@@ -1065,7 +1079,7 @@ class MainWindow(QMainWindow):
         return None, None, None, None
 
     def _current_stream(self):
-        """(sdat, sdat_key, stream_id, name) for the current STRM item, or Nones."""
+        """Returns (sdat, sdat_key, stream_id, name) for the current STRM item, or four Nones."""
         it = self.tree.currentItem()
         if it is None or not self._sdats or it.data(0, ROLE_KIND) != 'strm':
             return None, None, None, None
@@ -1078,7 +1092,7 @@ class MainWindow(QMainWindow):
         return (self._generation, sk, 'strm', stream_id)
 
     def _current_ctr_sound(self):
-        """(archive, sdat_key, sound) for the current 3DS item, or Nones."""
+        """Returns (archive, sdat_key, sound) for the current 3DS item, or three Nones."""
         it = self.tree.currentItem()
         if it is None or not self._sdats or it.data(0, ROLE_KIND) not in ('centry', 'cstrmlayer'):
             return None, None, None
@@ -1087,7 +1101,7 @@ class MainWindow(QMainWindow):
         return arch, sk, arch.sound(it.data(0, ROLE_INDEX))
 
     def _current_ctr_layer(self):
-        """Stereo layer index of the current 3DS stream item, or None."""
+        """Returns the stereo layer index of the current 3DS stream item, or None."""
         it = self.tree.currentItem()
         if it is None or it.data(0, ROLE_KIND) != 'cstrmlayer':
             return None
@@ -1097,7 +1111,7 @@ class MainWindow(QMainWindow):
         return (self._generation, sk, 'ctr', sound.index, self.settings['rate'], layer)
 
     def _current_dse_sound(self):
-        """(archive, sdat_key, entry) for the current DSE item, or Nones."""
+        """Returns (archive, sdat_key, entry) for the current DSE item, or three Nones."""
         it = self.tree.currentItem()
         if it is None or not self._sdats or it.data(0, ROLE_KIND) != 'dseq':
             return None, None, None
@@ -1109,7 +1123,7 @@ class MainWindow(QMainWindow):
         return (self._generation, sk, 'dse', entry.index, DSE_RATE)
 
     def _current_key(self):
-        """Cache key of the currently selected playable item (DS, 3DS or DSE), or None"""
+        """Returns the cache key of the current playable item, or None."""
         _sd, sk, seqarc, entry = self._current_playable()
         if entry is not None:
             return self._cache_key(sk, seqarc, entry)
@@ -1131,15 +1145,9 @@ class MainWindow(QMainWindow):
         sdat = self._sdat_for(it)
         kind = it.data(0, ROLE_KIND)
         self.player.setVisible(kind in ('entry', 'seq', 'centry', 'cstrmlayer', 'dseq', 'strm'))
-        for lbl in (
-            self.lbl_bank,
-            self.lbl_format,
-            self.lbl_volume,
-            self.lbl_duration,
-            self.lbl_loop,
-            self.lbl_status,
-        ):
+        for lbl in (self.lbl_bank, self.lbl_format, self.lbl_volume, self.lbl_duration, self.lbl_loop, self.lbl_status):
             lbl.setText('-')
+        shown_banks = []
         if kind in ('entry', 'seq'):
             _sd, sk, seqarc, entry = self._current_playable()
             self.lbl_name.setText(entry.name)
@@ -1159,6 +1167,8 @@ class MainWindow(QMainWindow):
             self.lbl_bank.setText(bank)
             self.lbl_volume.setText(str(entry.volume))
             self._show_render(self._cache.get(self._cache_key(sk, seqarc, entry)))
+            if sdat is not None:
+                shown_banks = [lambda p, b=entry.bank_id: self._fill_sdat_bank(p, sdat, b)]
         elif kind == 'strm':
             _sd, sk, stream_id, name = self._current_stream()
             self.lbl_name.setText(name)
@@ -1169,8 +1179,7 @@ class MainWindow(QMainWindow):
             except (LookupError, ValueError):
                 strm = None
             if strm is not None:
-                self.lbl_format.setText(
-                    f'{strm.codec_name}, {strm.channels} ch, {strm.sample_rate} Hz')
+                self.lbl_format.setText(f'{strm.codec_name}, {strm.channels} ch, {strm.sample_rate} Hz')
             vol = next((v for i, _n, v in sdat.stream_list if i == stream_id), None)
             if vol is not None:
                 self.lbl_volume.setText(str(vol))
@@ -1195,6 +1204,7 @@ class MainWindow(QMainWindow):
             if kl == 'seq' and sound.bank_ids:
                 shown = ', '.join(self._ctr_bank_label(arch, b) for b in sound.bank_ids if b != 0xFFFFFF)
                 self.lbl_bank.setText(shown or '-')
+                shown_banks = [lambda p, b=b: self._fill_ctr_bank(p, arch, b) for b in sound.bank_ids if b != 0xFFFFFF]
             if kl == 'strm':
                 self.lbl_format.setText(self._stream_format_label(arch.stream_format(sound)))
             if sound.volume is not None:
@@ -1225,7 +1235,7 @@ class MainWindow(QMainWindow):
             self.lbl_name.setText(it.text(0))
             folder = it.data(0, ROLE_ARC)
             self.lbl_kind.setText(DSE_COLLECTION_TITLE.get(folder, 'Sound collection'))
-            count = it.text(2).split(',')[0] # the tree suffix counts unused slots
+            count = it.text(2).split(',')[0] # t tree text may carry an unused-slot suffix
             self.lbl_where.setText(f'{count} {DSE_COLLECTION_NOUN.get(folder, "sounds")}')
             self.lbl_status.setText(f'from {arch.label}')
         elif kind in ('dbank', 'dpre'):
@@ -1252,13 +1262,7 @@ class MainWindow(QMainWindow):
                 lbl = self._sdats[sk][0] if sk in self._sdats else ''
                 self.lbl_status.setText(f'from {lbl}' if lbl else 'select to export all streams')
         elif kind == 'cbank':
-            arch = self._sdat_for(it)
-            self.lbl_name.setText(it.text(0))
-            self.lbl_kind.setText('Instrument bank (CBNK)')
-            self.lbl_where.setText(f'bank {it.text(1)}')
-            wars = self._ctr_bank_wars(arch, it.data(0, ROLE_INDEX))
-            if wars:
-                self.lbl_bank.setText('wave archives: ' + ', '.join(str(w) for w in wars))
+            self._fill_ctr_bank(self.info, self._sdat_for(it), it.data(0, ROLE_INDEX))
         elif kind == 'cwarv':
             self.lbl_name.setText(it.text(0))
             self.lbl_kind.setText('Wave archive (CWAR)')
@@ -1294,22 +1298,7 @@ class MainWindow(QMainWindow):
                 self.lbl_status.setText(f'from {lbl}' if lbl else 'select to export all streams')
         elif kind == 'bank':
             if sdat is not None:
-                bid = it.data(0, ROLE_INDEX)
-                self.lbl_name.setText(it.text(0))
-                self.lbl_kind.setText('Instrument bank (SBNK)')
-                self.lbl_where.setText(f'bank {bid}')
-                if sdat.bank_is_null(bid):
-                    self.lbl_bank.setText('NULL slot - filled at runtime by the game; use Settings > Bank map to pin a substitute, or let auto-resolution pick one per entry')
-                else:
-                    meta = sdat.bank_meta(bid)
-                    if meta:
-                        _e, _c, wids = meta
-                        names = []
-                        for w in wids:
-                            if w is not None:
-                                wn = next((n for i, n, _c2 in sdat.wave_archive_list if i == w), str(w))
-                                names.append(f'{w} ({wn})')
-                        self.lbl_bank.setText('wave archives: ' + (', '.join(names) or 'none'))
+                self._fill_sdat_bank(self.info, sdat, it.data(0, ROLE_INDEX))
         elif kind == 'war':
             self.lbl_name.setText(it.text(0))
             self.lbl_kind.setText('Wave archive (SWAR)')
@@ -1323,28 +1312,78 @@ class MainWindow(QMainWindow):
             self.lbl_name.setText(it.text(0))
             self.lbl_kind.setText('-')
             self.lbl_where.setText('-')
+        self._show_bank_panels(shown_banks)
+
+    def _show_bank_panels(self, fillers):
+        """Shows the bank panels filled by the given callables and hides the rest."""
+        used = 0
+        for fill in fillers[:MAX_BANK_PANELS]:
+            panel = self.bank_panels[used]
+            panel.clear()
+            if fill(panel):
+                panel.show()
+                used += 1
+        for panel in self.bank_panels[used:]:
+            panel.hide()
+        self.info_scroll.fit()
+
+    def _fill_sdat_bank(self, panel, sdat, bid):
+        """Fills a panel with the SBNK details of a bank, or returns False when the bank is missing."""
+        row = next((b for b in sdat.bank_list if b[0] == bid), None)
+        if row is None:
+            return False
+        _bid, name, _wids = row
+        null = sdat.bank_is_null(bid)
+        panel.set('name', name or ('(null / dynamic slot)' if null else '-'))
+        panel.set('kind', 'Instrument bank (SBNK)')
+        panel.set('where', f'bank {bid}')
+        if null:
+            panel.set('bank', 'NULL slot - filled at runtime by the game, use Settings > Bank map to pin a substitute, or let auto-resolution pick one per entry')
+        else:
+            meta = sdat.bank_meta(bid)
+            if meta:
+                _e, _c, wids = meta
+                names = []
+                for w in wids:
+                    if w is not None:
+                        wn = next((n for i, n, _c2 in sdat.wave_archive_list if i == w), str(w))
+                        names.append(f'{w} ({wn})')
+                panel.set('bank', 'wave archives: ' + (', '.join(names) or 'none'))
+        return True
+
+    def _fill_ctr_bank(self, panel, arch, index):
+        """Fills a panel with the CBNK details of a bank, or returns False when the index is out of range."""
+        if not 0 <= index < len(arch.banks):
+            return False
+        panel.set('name', arch.banks[index][1] or f'BANK_{index}')
+        panel.set('kind', 'Instrument bank (CBNK)')
+        panel.set('where', f'bank {index}')
+        wars = self._ctr_bank_wars(arch, index)
+        if wars:
+            panel.set('bank', 'wave archives: ' + ', '.join(str(w) for w in wars))
+        return True
 
     def _ctr_folder_parts(self, arch, key):
-        """(sound-set ordinal, display name) of a CSAR folder key, ordinal None when ungrouped."""
+        """Returns the sound set ordinal and display name of a CSAR folder key, ordinal None when ungrouped."""
         idx = arch.folder_ids.get(key)
         if idx is None:
             return None, 'Ungrouped'
         return idx, (key.split('_', 1)[1] if '_' in key else key)
 
     def _ctr_bank_label(self, arch, bank_id):
-        """Bank id followed by its CSAR name when the table has one."""
+        """Returns the bank id with its CSAR name when one is known."""
         name = arch.bank_name(bank_id)
         return f'{bank_id} {name}' if name else str(bank_id)
 
     def _stream_format_label(self, fmt):
-        """Codec, channel count and native rate of a stream, or '-' when unknown."""
+        """Returns the codec, channel count and rate of a stream, or '-' when unknown."""
         if fmt is None:
             return '-'
         codec, channels, rate = fmt
         return f'{codec}, {channels} ch, {rate} Hz'
 
     def _ctr_bank_wars(self, arch, bank_index):
-        """Wave-archive indices of a CBNK, empty when the bank is ambiguous or unreadable."""
+        """Returns the wave archive indices of a CBNK, or an empty list when unreadable."""
         try:
             return arch.bank_wave_archives(bank_index)
         except (LookupError, ValueError):
@@ -1366,8 +1405,6 @@ class MainWindow(QMainWindow):
         if res.bank_label and '->' in res.bank_label:
             self.lbl_bank.setText(self.lbl_bank.text().split('(')[0] + f'(auto: {res.bank_label})')
 
-    # -- bank resolver -------------------------------------------------------
-
     def _override_map(self):
         try:
             return parse_bank_map(self.settings['bank_map'])
@@ -1383,8 +1420,6 @@ class MainWindow(QMainWindow):
     def _cache_key(self, sk, seqarc, entry):
         return (self._generation, sk, seqarc.arc_id, entry.index, self.settings['rate'])
 
-    # -- playback ------------------------------------------------------------
-
     def _show_render_progress(self, name):
         self.statusBar().clearMessage()
         self._render_status_label.setText(f'Rendering {name}')
@@ -1392,7 +1427,7 @@ class MainWindow(QMainWindow):
         self._update_render_progress_width()
 
     def _update_render_progress_width(self):
-        """Keep the render indicator aligned and sized."""
+        """Aligns and sizes the render indicator within the status bar."""
         if not self._render_status.isVisible():
             return
         self.statusBar().layout().activate()
@@ -1408,13 +1443,7 @@ class MainWindow(QMainWindow):
     def eventFilter(self, obj, event):
         if obj is getattr(self, '_left_panel', None) and event.type() == QEvent.Resize:
             self._update_render_progress_width()
-        elif (
-            obj is getattr(self, 'tree', None)
-            and event.type() == QEvent.KeyPress
-            and event.key() == Qt.Key_Space
-            and not event.modifiers()
-            and not event.isAutoRepeat()
-        ):
+        elif obj is getattr(self, 'tree', None) and event.type() == QEvent.KeyPress and event.key() == Qt.Key_Space and not event.modifiers() and not event.isAutoRepeat():
             self._toggle_play_pause()
             return True
         return super().eventFilter(obj, event)
@@ -1426,7 +1455,7 @@ class MainWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def _on_loaded_changed(self, key):
-        """Bold the tree row matching the player's loaded track."""
+        """Bolds the tree row of the track loaded in the player."""
         item = None
         if key is not None:
             base = tuple(key[1:4])
@@ -1435,7 +1464,7 @@ class MainWindow(QMainWindow):
         self._set_playing_item(item)
 
     def _set_playing_item(self, item):
-        """Bold row for tree item currently loaded in player."""
+        """Bolds the tree item loaded in the player and restores the previous one."""
         if self._playing_item is item:
             return
         if self._playing_item is not None:
@@ -1516,7 +1545,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f'{cached.name}: {cached.status} ({cached.error})' if cached.error else '')
 
     def _play_stream(self, sdat, sk, stream_id, name):
-        """Play an SDAT streamed sound: cached decode or decode in a worker."""
+        """Plays an SDAT stream from the cache, or decodes it in a worker."""
         key = self._strm_cache_key(sk, stream_id)
         cached = self._cache.get(key)
         if cached is not None:
@@ -1538,7 +1567,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _play_ctr(self, archive, sk, sound):
-        """Play a 3DS CSAR sound: cached audio, seamless sequence preview, or one-shot render."""
+        """Plays a 3DS CSAR sound from the cache, as a live sequence preview or as a one-shot render."""
         layer = self._current_ctr_layer()
         key = self._ctr_cache_key(sk, sound, layer)
         if archive.kind_label(sound) == 'strm' and layer is None:
@@ -1547,7 +1576,7 @@ class MainWindow(QMainWindow):
                 names = ', '.join(f'c{2 * k}-{2 * k + 1}' for k in range(layers))
                 self.statusBar().showMessage(f'{sound.name}: {layers} stereo layers ({names}), select one')
                 return
-        if archive.kind_label(sound) == 'seq':
+        if archive.kind_label(sound) == 'seq' and not archive.may_use_driver():
             if self.player.loaded_key == key and audio.is_live():
                 audio.request_seek(0)
                 self.player.resume()
@@ -1575,7 +1604,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _play_ctr_live(self, archive, key, sound):
-        """Start seamless 3DS sequence preview (CtrLiveWorker)."""
+        """Starts the live preview of a 3DS sequence."""
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(sound.name)
@@ -1588,7 +1617,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _ctr_live_meta(self, key, res):
-        """CtrLiveWorker reported exact length and loops."""
+        """Stores the result of a finished live 3DS preview and shows its length."""
         if key != self._preview_key:
             return
         self._hide_render_progress()
@@ -1603,7 +1632,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f'{res.name}: {res.status} ({res.error})' if res.error else '')
 
     def _play_dse(self, archive, sk, entry):
-        """Play a DSE sound: cached audio, seamless sequence preview, or one-shot decode."""
+        """Plays a DSE sound from the cache, as a live sequence preview or as a one-shot decode."""
         key = self._dse_cache_key(sk, entry)
         if entry.kind in ('seq', 'sfx'):
             if self.player.loaded_key == key and audio.is_live():
@@ -1632,7 +1661,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _play_dse_live(self, archive, key, entry):
-        """Start seamless DSE sequence preview (DseLiveWorker)."""
+        """Starts the live preview of a DSE sequence."""
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(entry.name)
@@ -1645,7 +1674,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _dse_live_meta(self, key, res):
-        """DseLiveWorker reported exact length."""
+        """Stores the result of a finished live DSE preview and shows its length."""
         if key != self._preview_key:
             return
         self._hide_render_progress()
@@ -1674,14 +1703,13 @@ class MainWindow(QMainWindow):
             self._play(key, res)
             layer = key[5] if len(key) > 5 else None
             if layer is not None:
-                # which stereo layer is playing
                 self.statusBar().showMessage(f'{res.name} c{2 * layer}-{2 * layer + 1}: {res.duration:.2f}s')
         else:
             self.player.clear()
             self.statusBar().showMessage(f'{res.name}: {res.status} ({res.error})' if res.error else '')
 
     def _play_music_live(self, sdat, sk, key, seqarc, entry):
-        """Start seamless live music preview (LiveWorker)."""
+        """Starts the live preview of a music sequence."""
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(entry.name)
@@ -1694,7 +1722,7 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _music_meta(self, key, res):
-        """LiveWorker reported exact length/loops."""
+        """Stores the result of a finished live music preview and shows its length."""
         if key != self._preview_key:
             return
         self._hide_render_progress()
@@ -1723,7 +1751,7 @@ class MainWindow(QMainWindow):
             worker.wait()
 
     def _play(self, key, res):
-        # 3DS streams carry their native rate, DS renders use the settings rate
+        # r without a native rate use the configured rate
         if self.player.load_result(key, res, res.rate or self.settings['rate']):
             self.statusBar().showMessage(f'{res.name}: {res.duration:.2f}s')
             return True
@@ -1732,8 +1760,7 @@ class MainWindow(QMainWindow):
 
     def _evict_cache(self):
         def total_bytes():
-            return sum(r.audio.nbytes for r in self._cache.values()
-            if r.audio is not None)
+            return sum(r.audio.nbytes for r in self._cache.values() if r.audio is not None)
 
         while len(self._cache) > CACHE_SIZE or (len(self._cache) > 1 and total_bytes() > CACHE_MAX_BYTES):
             self._cache.popitem(last=False)
@@ -1747,10 +1774,8 @@ class MainWindow(QMainWindow):
         self.player.clear()
         self.statusBar().showMessage(f'Render failed: {msg}')
 
-    # -- export --------------------------------------------------------------
-
     def _selected_jobs(self):
-        """Build tagged jobs from the tree selection."""
+        """Returns the export jobs for the current tree selection."""
         per_sdat = {}
         for it in self.tree.selectedItems():
             sk = self._sdat_key_for(it)
@@ -1769,7 +1794,7 @@ class MainWindow(QMainWindow):
                 idxs = {s.index for s in sdat.folders[arc] if s.kind == kfilter}
                 p['partial'].setdefault(arc, set()).update(idxs)
             elif kind == 'cstrmlayer':
-                # a layer selects its stream and narrows the export to that pair
+                # A layer narrows the export to that channel pair
                 arc = it.data(0, ROLE_ARC)
                 idx = it.data(0, ROLE_INDEX)
                 p['partial'].setdefault(arc, set()).add(idx)
@@ -1778,7 +1803,7 @@ class MainWindow(QMainWindow):
                 arc = it.data(0, ROLE_ARC)
                 idx = it.data(0, ROLE_INDEX)
                 p['partial'].setdefault(arc, set()).add(idx)
-                # the container wins: selecting it exports every layer
+                # s a container exports every layer of it
                 p['containers'].add((arc, idx))
             elif kind == 'seq':
                 p['seq'].add(it.data(0, ROLE_INDEX))
@@ -1790,10 +1815,10 @@ class MainWindow(QMainWindow):
                 p['all_strms'] = True
         jobs = []
         for sk, p in per_sdat.items():
-            # 3DS/DSE folders are keyed by name, DS archives by id
+            # 3DS and DSE folders are keyed by name, DS archives by id
             obj = self._sdats[sk][1]
             arc_kind = 'dse' if isinstance(obj, DseArchive) else ('carc' if isinstance(obj, CtrArchive) else 'arc')
-            # selected container exports every layer of its stream
+            # A selected container drops its layer selections
             for arc, idx in p['containers']:
                 p['layers'].get(arc, {}).pop(idx, None)
             for a in sorted(p['whole']):
@@ -1814,10 +1839,7 @@ class MainWindow(QMainWindow):
     def export_selection(self):
         jobs = self._selected_jobs()
         if not jobs:
-            QMessageBox.information(
-                self, 'DualRip',
-                'Select entries, archives or sequences first (Ctrl/Shift-click for multiple).',
-            )
+            QMessageBox.information(self, 'DualRip', 'Select entries, archives or sequences first (Ctrl/Shift-click for multiple).')
             return
         self._open_export(jobs)
 
@@ -1850,29 +1872,19 @@ class MainWindow(QMainWindow):
         if dlg.exec():
             old = self.settings
             self.settings = load_settings()
-            if (
-                old['rate'] != self.settings['rate']
-                or old['bank_map'] != self.settings['bank_map']
-                or old.get('group', '') != self.settings.get('group', '')
-            ):
+            if old['rate'] != self.settings['rate'] or old['bank_map'] != self.settings['bank_map'] or old.get('group', '') != self.settings.get('group', ''):
                 self._cancel_preview()
                 self._cache.clear()
                 self._resolvers.clear()
                 self.player.clear()
-                # a group change re-targets the variant resolution of every CSAR
+                # A group change applies to every loaded CSAR archive
                 for _label, sdat in self._sdats.values():
                     if isinstance(sdat, CtrArchive):
                         sdat.set_prefer_group(self.settings.get('group', ''))
             self.statusBar().showMessage('Settings saved.')
 
     def show_about(self):
-        QMessageBox.about(
-            self,'About DualRip',
-            f'<b>DualRip {__version__}</b><br>'
-            'Nintendo DS SDAT sound-effect (SSAR) and music (SSEQ) ripper,<br>'
-            'and Nintendo 3DS CSAR ripper (CSEQ sequences, CWSD wave sounds, BCSTM streams).<br><br>'
-            'Playback core is a Python port of the FeOS Sound System (fincs), as adapted by Naram Qashat (CyberBotX) for the NCSF player (in_xsf). Driver tables originate from disassembly of Nintendo\'s NNS sound driver by those authors.',
-        )
+        QMessageBox.about(self, 'About DualRip', f'<b>DualRip {__version__}</b><br>' 'Nintendo DS SDAT sound-effect (SSAR) and music (SSEQ) ripper,<br>' 'and Nintendo 3DS CSAR ripper (CSEQ sequences, CWSD wave sounds, BCSTM streams).<br><br>' 'Playback core is a Python port of the FeOS Sound System (fincs), as adapted by Naram Qashat (CyberBotX) for the NCSF player (in_xsf). Driver tables originate from disassembly of Nintendo\'s NNS sound driver by those authors.')
 
     def closeEvent(self, event):
         self._cancel_preview()

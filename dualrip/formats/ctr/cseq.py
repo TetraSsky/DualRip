@@ -1,4 +1,4 @@
-"""3DS CSEQ, CBNK, CWAR, CWAV parsing and CSAR-aware resolution."""
+"""3DS CSEQ, CBNK, CWAR and CWAV parsing."""
 
 import struct
 from . import cstm
@@ -22,10 +22,9 @@ class Cwav:
             secs[sid] = off
         info = secs[0x7000]
         data_off = secs[0x7001]
-        # body: codec u8, loop u8, pad u16, rate u32, loop_start u32, loop_end u32, reserved u32, then channel info reference table
+        # body: codec u8, loop u8, pad u16, rate, loop start, loop end, reserved u32
         codec, loop = struct.unpack_from('<BB', data, info + 8)
-        self.rate, self.loop_start, self.loop_end = struct.unpack_from(
-            '<III', data, info + 0x0C)
+        self.rate, self.loop_start, self.loop_end = struct.unpack_from('<III', data, info + 0x0C)
         self.loop = bool(loop)
         tbl = info + 0x1C
         count, = struct.unpack_from('<I', data, tbl)
@@ -33,7 +32,7 @@ class Cwav:
         for i in range(count):
             rid, _, roff = struct.unpack_from('<HHi', data, tbl + 4 + i * 8)
             ch = tbl + roff
-            # channel info: samples ref (0x1F00, relative to DATA), codec-info ref (0x0300 DSP-ADPCM), reserved u32
+            # sample ref (0x1F00, relative to DATA), codec info ref (0x0300 for DSP-ADPCM), reserved u32
             rid1, _, soff = struct.unpack_from('<HHi', data, ch)
             rid2, _, aoff = struct.unpack_from('<HHi', data, ch + 8)
             sample_off = data_off + 8 + soff
@@ -53,14 +52,14 @@ class Cwav:
                 chans.append([(b - 256 if b >= 128 else b) << 8 for b in raw])
             else:
                 raise NotImplementedError('CWAV codec %d' % codec)
-        # waves are mono in practice, mix down if stereo
+        # stereo waves are mixed down to mono
         if len(chans) == 1:
             self.samples = chans[0]
         else:
             self.samples = [sum(c[i] for c in chans) // len(chans) for i in range(len(chans[0]))]
 
 def parse_cwar(data):
-    """CWAR to a list of raw CWAV blobs."""
+    """List of raw CWAV blobs in a CWAR."""
     if data[:4] != b'CWAR':
         raise ValueError('bad CWAR magic %r' % data[:4])
     nsec, = struct.unpack_from('<H', data, 0x10)
@@ -121,7 +120,7 @@ class Cbnk:
                 self.instruments.append(None if roff == -1 else self._read_node(tbl + roff, 0))
 
     def _read_node(self, off, depth):
-        """A node wraps one typed reference (direct/range/index table), entries lead to the next level, leaves are velocity regions."""
+        """Node of the instrument region tree, leaves are velocity regions."""
         d = self.data
         if depth == 2:
             return self._read_vel_region(off)
@@ -212,7 +211,7 @@ class Cbnk:
         return self._select(keyreg, velocity)
 
 def parse_cseq(data):
-    """Returns (bytecode bytes, {label_name: offset})."""
+    """Bytecode bytes and label offsets of a CSEQ."""
     if data[:4] != b'CSEQ':
         raise ValueError('bad CSEQ magic %r' % data[:4])
     nsec, = struct.unpack_from('<H', data, 0x10)
@@ -234,11 +233,11 @@ def parse_cseq(data):
     return blob, labels
 
 class SoundContext:
-    """Resolves sounds/banks/wars through the CSAR (group-aware)."""
+    """Lookup of banks and waves in a CSAR, with group variants."""
 
     def __init__(self, csar, group_variants, prefer_group=None):
         self.csar = csar
-        self.group_variants = group_variants # fid -> {bytes: [labels]}
+        self.group_variants = group_variants # fileId to {file bytes: labels}
         self.prefer_group = prefer_group
         self._cwar_cache = {}
         self._cwav_cache = {}
@@ -258,9 +257,7 @@ class SoundContext:
                 if any(self.prefer_group in lb for lb in labels):
                     return fdata
         groups = sorted({lb for v in variants.values() for lb in v})
-        raise LookupError(
-            'file %d (%s) exists in %d per-group variants; pass --group with '
-            'one of: %s' % (fid, what, len(variants), ', '.join(groups)))
+        raise LookupError('file %d (%s) exists in %d per-group variants, pass --group with one of: %s' % (fid, what, len(variants), ', '.join(groups)))
 
     def bank(self, bank_item):
         if bank_item not in self._bank_cache:
@@ -273,8 +270,7 @@ class SoundContext:
         if key not in self._cwav_cache:
             if war_item not in self._cwar_cache:
                 fid = self.csar.wars[war_item]
-                self._cwar_cache[war_item] = parse_cwar(
-                    self.file_bytes(fid, 'war %d' % war_item))
+                self._cwar_cache[war_item] = parse_cwar(self.file_bytes(fid, 'war %d' % war_item))
             self._cwav_cache[key] = Cwav(self._cwar_cache[war_item][wav_index])
         return self._cwav_cache[key]
 

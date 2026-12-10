@@ -2,14 +2,11 @@
 
 import copy
 import numpy as np
-from .cprims import (
-    AMPL_K, AMPL_THRESHOLD, CS_NONE, CS_RELEASE, DRIVER_HZ,
-    cdiv, cnv_attack, cnv_fall, cnv_sust,
-)
+from .cprims import AMPL_K, AMPL_THRESHOLD, CS_NONE, CS_RELEASE, DRIVER_HZ, cdiv, cnv_attack, cnv_fall, cnv_sust
 from .sequencer import CseqPlayer
 
 def _int16_stereo(left, right):
-    """Float sample lists to an int16 stereo block, clipped like the one-shot path."""
+    """Float sample lists to an int16 stereo block, clipped to the int16 range."""
     out = np.empty((len(left), 2), dtype=np.int16)
     out[:, 0] = np.clip(left, -32768, 32767)
     out[:, 1] = np.clip(right, -32768, 32767)
@@ -18,20 +15,19 @@ def _int16_stereo(left, right):
 class LiveRenderer:
     """Resumable, seekable driver for one CSEQ entry."""
 
-    def __init__(self, blob, start_offset, bank_lookup, rate, channel_prio, hold_seconds=2.0, loop_passes=2, base_vol=127, effects=None):
+    def __init__(self, blob, start_offset, bank_lookup, rate, channel_prio, hold_seconds=2.0, loop_passes=2, base_vol=127):
         self.rate = rate
         self.hold_seconds = hold_seconds
         self.channel_prio = channel_prio
         self.loop_passes = loop_passes
         self.base_vol = base_vol
-        self.effects = effects
-        self.ply = CseqPlayer(blob, bank_lookup, rate, channel_prio, loop_passes, base_vol, effects)
+        self.ply = CseqPlayer(blob, bank_lookup, rate, channel_prio, loop_passes, base_vol)
         self.ply.setup(start_offset)
         self.ply.timer()
         self.samples_per_clock = rate / DRIVER_HZ
         self.frac = 0.0
-        self.total = 0 # samples advanced
-        self.emitted = 0 # recorded samples
+        self.total = 0
+        self.emitted = 0
         self.recording = False
         self.tick0_ran = False
         self.idle_clocks = 0
@@ -39,7 +35,7 @@ class LiveRenderer:
 
     @staticmethod
     def _share_memo(ply):
-        """Deepcopy memo keeping the sequence bytes and the sample arrays shared."""
+        """Deepcopy memo that keeps the sequence bytes and sample arrays shared."""
         memo = {id(ply.blob): ply.blob}
         for v in ply.voices:
             samples = getattr(v, 'samples', None)
@@ -56,7 +52,6 @@ class LiveRenderer:
             'channel_prio': self.channel_prio,
             'loop_passes': self.loop_passes,
             'base_vol': self.base_vol,
-            'effects': self.effects,
             'samples_per_clock': self.samples_per_clock,
             'frac': self.frac,
             'total': self.total,
@@ -76,7 +71,6 @@ class LiveRenderer:
         r.channel_prio = snap['channel_prio']
         r.loop_passes = snap['loop_passes']
         r.base_vol = snap['base_vol']
-        r.effects = snap['effects']
         r.ply = copy.deepcopy(snap['ply'], cls._share_memo(snap['ply']))
         r.samples_per_clock = snap['samples_per_clock']
         r.frac = snap['frac']
@@ -96,7 +90,7 @@ class LiveRenderer:
         return None
 
     def step(self, produce=True):
-        """Advance one driver clock; returns an int16 (n, 2) block or None."""
+        """Int16 (n, 2) block of one driver clock, or None."""
         ply = self.ply
         frozen = ply.tempo == 0 and ply.tempoCount < ply.tick_threshold()
         seq_done = ply.all_tracks_ended() or frozen
@@ -106,7 +100,7 @@ class LiveRenderer:
         if seq_done:
             self.idle_clocks += 1
             if self.idle_clocks > int(self.hold_seconds * DRIVER_HZ):
-                # endless notes only the game can stop
+                # endless notes are released after the hold time
                 for v in ply.voices:
                     if v.state > CS_NONE and v.state != CS_RELEASE:
                         v.release()
@@ -143,14 +137,14 @@ class LiveRenderer:
         return out
 
     def fast_forward_to(self, target_sample):
-        """Silent fast-forward until emitted >= target_sample or the render ends."""
+        """Advances silently until emitted reaches target_sample or the render ends."""
         while not self.finished and self.emitted < target_sample:
             self.step(produce=False)
         return self.emitted
 
-def render_entry(blob, start_offset, bank_lookup, rate, channel_prio, hold_seconds=2.0, loop_passes=2, base_vol=127, effects=None):
-    """Render one CSEQ entry to (chans, loop, unapplied)."""
-    ply = CseqPlayer(blob, bank_lookup, rate, channel_prio, loop_passes, base_vol, effects)
+def render_entry(blob, start_offset, bank_lookup, rate, channel_prio, hold_seconds=2.0, loop_passes=2, base_vol=127):
+    """(chans, loop, unapplied) of one CSEQ entry."""
+    ply = CseqPlayer(blob, bank_lookup, rate, channel_prio, loop_passes, base_vol)
     ply.setup(start_offset)
     ply.timer()
 
@@ -172,7 +166,7 @@ def render_entry(blob, start_offset, bank_lookup, rate, channel_prio, hold_secon
         if seq_done:
             idle_clocks += 1
             if idle_clocks > hold_clocks:
-                # endless notes only the game can stop: release and drain
+                # endless notes are released and drained
                 for v in ply.voices:
                     if v.state > CS_NONE and v.state != CS_RELEASE:
                         v.release()
@@ -201,7 +195,7 @@ def render_entry(blob, start_offset, bank_lookup, rate, channel_prio, hold_secon
     return chans, loop, ply.unapplied
 
 def render_wsd(ctx, cwsd, item_index, rate, base_vol):
-    """Render one wave-sound item to per-channel int16."""
+    """Per-channel int16 samples of one wave sound item."""
     item = cwsd.items[item_index]
     if item is None:
         raise LookupError('null WSD item %d' % item_index)
@@ -217,7 +211,7 @@ def render_wsd(ctx, cwsd, item_index, rate, base_vol):
         smp = cwav.samples
         ln = len(smp)
         total = int(ln / inc) if not cwav.loop else int(ln / inc)
-        # A/D/S envelope in dB
+        # attack, decay, sustain envelope in dB
         vol_db = (cnv_sust(base_vol) + cnv_sust(note.volume) + cnv_sust(127))
         attackLvl = cnv_attack(note.attack)
         decayRate = cnv_fall(note.decay)
@@ -262,7 +256,7 @@ def render_wsd(ctx, cwsd, item_index, rate, base_vol):
         vol_l = 1.0 if pan <= 64 else (127 - pan) / 63.0
         vol_r = 1.0 if pan >= 64 else pan / 64.0
         rendered.append((pos_f, out, vol_l, vol_r))
-    # mix each event at its position (seconds)
+    # mix each event at its position in seconds
     end = 0
     for pos_f, out, _, _ in rendered:
         end = max(end, int(pos_f * rate) + len(out))

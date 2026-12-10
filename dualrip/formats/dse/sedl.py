@@ -1,8 +1,6 @@
-"""SEDL parsing (DSE): sequenced sound effects."""
+"""Parsing of SEDL sound effect sequences."""
 
 import struct
-
-_SONG_TPQN_OFFSET = 0x30 # the param block sits at (first trk - 0x30); tpqn at +2
 
 def _find_all(data, token):
     out, i = [], 0
@@ -15,14 +13,14 @@ def _find_all(data, token):
     return out
 
 def _valid_chunk(data, off, magic):
-    """A real 4-aligned DSE chunk with an in-bounds length, not a byte coincidence."""
+    """True if a 4-aligned chunk with the given magic and a valid length starts at off."""
     if data[off:off + 4] != magic or (off & 3):
         return False
     clen = struct.unpack_from('<I', data, off + 0x0C)[0]
     return 0 <= clen and off + 0x10 + clen <= len(data)
 
 def _tpqn_before(data, trk_off):
-    """Return the TPQN value from the param block before a trk chunk, or 48 if not found."""
+    """TPQN from the param block before a trk chunk, or 48 when not found."""
     lo = max(0x40, trk_off - 0x40)
     for o in range(trk_off - 6, lo - 1, -1):
         if data[o] == 1 and data[o + 1] == 0 and data[o + 4] == 1 and data[o + 5] == 0xFF:
@@ -30,7 +28,7 @@ def _tpqn_before(data, trk_off):
     return 48
 
 def parse_sedl(data):
-    """[(tpqn, [track_event_bytes, ...]), ...] — one entry per SFX sequence."""
+    """List of (tpqn, track event bytes) tuples, one per SFX sequence."""
     if data[:4] != b'sedl':
         raise ValueError('not a SEDL')
     marks = sorted([(o, 'trk') for o in _find_all(data, b'trk ') if _valid_chunk(data, o, b'trk ')] + [(o, 'eoc') for o in _find_all(data, b'eoc ') if _valid_chunk(data, o, b'eoc ')])

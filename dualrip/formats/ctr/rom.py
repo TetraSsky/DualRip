@@ -1,4 +1,4 @@
-"""3DS ROM access: a built-in reader for decrypted images, pyctr for encrypted ones."""
+"""3DS ROM container and RomFS access."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import struct
 MEDIA_UNIT = 0x200
 
 class Boot9RequiredError(RuntimeError):
-    """Raised when opening an encrypted ROM with no boot ROM file set."""
+    """Raised when an encrypted ROM is opened without a boot ROM file."""
 
     def __init__(self, rom_path):
         super().__init__(f'{os.path.basename(rom_path)} is encrypted and no boot ROM (boot9.bin) is set in Settings.')
@@ -17,7 +17,7 @@ def _align(value, unit):
     return (value + unit - 1) // unit * unit
 
 class _FileWindow:
-    """Read-only view of a byte range of a file, with its own handle."""
+    """Read-only view of a byte range of a file."""
 
     def __init__(self, path, offset, size):
         self._f = open(path, 'rb')
@@ -40,9 +40,6 @@ class _FileWindow:
         elif whence == 2:
             pos += self._size
         self._pos = max(0, pos)
-        return self._pos
-
-    def tell(self):
         return self._pos
 
     def close(self):
@@ -71,8 +68,7 @@ class PlainRomFS:
                 lv3_offset += _align(0x60 + master_hash_size, lv3_block)
                 f.seek(lv3_offset)
             lv3 = struct.unpack('<10I', f.read(0x28))
-            (header_size, _dh_off, _dh_size, dm_off, dm_size,
-             _fh_off, _fh_size, fm_off, fm_size, data_off) = lv3
+            (header_size, _dh_off, _dh_size, dm_off, dm_size, _fh_off, _fh_size, fm_off, fm_size, data_off) = lv3
             if header_size != 0x28:
                 raise ValueError('bad RomFS level 3 header size')
             self._data_offset = lv3_offset + data_off
@@ -81,13 +77,12 @@ class PlainRomFS:
             f.seek(lv3_offset + fm_off)
             filemeta = f.read(fm_size)
 
-        # path (lowercased) -> ('dir', name, children) or ('file', name, offset, size)
+        # lowercased path -> ('dir', name, children) or ('file', name, offset, size)
         self._nodes = {}
         self._walk_dir(dirmeta, filemeta, 0, '', 'ROOT')
 
     def _walk_dir(self, dirmeta, filemeta, entry_offset, path, name):
-        (_parent, _sibling, first_dir, first_file, _hash_next,
-         name_len) = struct.unpack_from('<6I', dirmeta, entry_offset)
+        (_parent, _sibling, first_dir, first_file, _hash_next, name_len) = struct.unpack_from('<6I', dirmeta, entry_offset)
         contents = []
         self._nodes[path.lower() or '/'] = ('dir', name, contents)
         offset = first_dir
@@ -100,8 +95,7 @@ class PlainRomFS:
             offset = sibling
         offset = first_file
         while offset != 0xFFFFFFFF:
-            (_parent, sibling, data_offset, size, _hash_next,
-             child_len) = struct.unpack_from('<IIQQII', filemeta, offset)
+            (_parent, sibling, data_offset, size, _hash_next, child_len) = struct.unpack_from('<IIQQII', filemeta, offset)
             child = filemeta[offset + 0x20:offset + 0x20 + child_len].decode('utf-16le')
             contents.append(child)
             self._nodes[(path + '/' + child).lower()] = ('file', child, data_offset, size)
@@ -154,8 +148,7 @@ class PlainRomReader:
 def _cia_content0(rom_path):
     """Offset of the first content of a .cia, or None if the CIA layer is encrypted."""
     with open(rom_path, 'rb') as f:
-        (header_size, _type, _version, cert_size, ticket_size, tmd_size,
-         _meta_size, _content_size) = struct.unpack('<IHHIIIIQ', f.read(0x20))
+        (header_size, _type, _version, cert_size, ticket_size, tmd_size, _meta_size, _content_size) = struct.unpack('<IHHIIIIQ', f.read(0x20))
         tmd_offset = _align(header_size, 0x40) + _align(cert_size, 0x40) + _align(ticket_size, 0x40)
         f.seek(tmd_offset)
         tmd = f.read(tmd_size)
@@ -216,7 +209,7 @@ def _open_encrypted(rom_path, boot9):
     return reader, reader.contents[0].romfs
 
 def open_romfs(rom_path, boot9=None):
-    """Open a .cia/.3ds ROM, returns (reader, romfs)."""
+    """Reader and RomFS of a .cia or .3ds ROM."""
     region = _plain_romfs_region(rom_path)
     if region is not None:
         romfs = PlainRomFS(rom_path, region)

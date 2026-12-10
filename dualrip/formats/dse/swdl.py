@@ -1,4 +1,4 @@
-"""SWDL bank parsing (DSE): wavi samples, prgi programs, pcmd data, ADPCM decode."""
+"""Parsing of SWDL banks with sample and program tables, and ADPCM decoding."""
 
 import struct
 import numpy as np
@@ -15,12 +15,13 @@ _STEP = np.array([
 _INDEX = np.array([-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8], dtype=np.int32)
 
 def decode_adpcm(data):
-    """IMA-ADPCM bytes to int16 array (4-byte preamble: predictor u16, step index u16)."""
+    """IMA-ADPCM bytes decoded to an int16 array."""
     nibbles = np.empty((len(data) - 4) * 2, dtype=np.int32)
     body = np.frombuffer(data[4:], dtype=np.uint8).astype(np.int32)
     nibbles[0::2] = body & 0x0F
     nibbles[1::2] = body >> 4
     out = np.empty(len(nibbles) + 1, dtype=np.int16)
+    # p: predictor u16, step index u16
     new_sample = data[0] | (data[1] << 8)
     if new_sample >= 0x8000:
         new_sample -= 0x10000
@@ -55,30 +56,31 @@ def decode_adpcm(data):
     return out
 
 class Sample:
-    """One wavi sample: format, loop, rate, and raw or decoded data."""
+    """One wavi sample with format, loop, rate and raw or decoded data."""
     __slots__ = ('id', 'fmt', 'root_key', 'fine_tune', 'coarse_tune', 'volume', 'pan', 'loop_enabled', 'sample_rate', 'loop_beg', 'loop_len', 'raw', 'pcm16')
 
     def pcm(self):
         """Decoded int16 samples (cached)."""
         if self.pcm16 is None:
+            raw = self.raw or b'' # banks without a pcmd chunk have no sample bytes
             if self.fmt == 0x200:
-                self.pcm16 = decode_adpcm(self.raw)
+                self.pcm16 = decode_adpcm(raw) if raw else np.zeros(0, dtype=np.int16)
             elif self.fmt == 0x100:
-                self.pcm16 = np.frombuffer(self.raw, dtype='<i2')
+                self.pcm16 = np.frombuffer(raw, dtype='<i2')
             else:
                 self.pcm16 = np.zeros(0, dtype=np.int16)
         return self.pcm16
 
 class Split:
-    """One prgi split: a key/velocity range mapped to a sample with an envelope."""
+    """One prgi split mapping a key and velocity range to a sample with an envelope."""
     __slots__ = ('low_key', 'high_key', 'low_vel', 'high_vel', 'sample_id', 'bend_range', 'fine_tune', 'coarse_tune', 'root_key', 'volume', 'pan', 'env_on', 'env_mult', 'atk_vol', 'attack', 'decay', 'sustain', 'hold', 'decay2', 'release')
 
 class Program:
-    """One prgi program: volume, pan, and a list of splits."""
+    """One prgi program with volume, pan and splits."""
     __slots__ = ('id', 'volume', 'pan', 'splits')
 
 class Swdl:
-    """Parsed SWDL bank: samples by id, programs by id, and the sample-bank flag."""
+    """Parsed SWDL bank with samples and programs by id, and the sample-bank flag."""
 
     def __init__(self, data):
         if data[:4] != b'swdl':
@@ -130,7 +132,7 @@ class Swdl:
             s.raw = None
             s.pcm16 = None
             if s.fmt == 0x200:
-                s.loop_beg = (loopbeg - 1) * 8
+                s.loop_beg = (loopbeg - 1) * 8 # loopbeg counts the 4-byte ADPCM preamble
                 s.loop_len = looplen * 8
             elif s.fmt == 0x100:
                 s.loop_beg = loopbeg * 2
@@ -155,7 +157,7 @@ class Swdl:
             prog.volume, prog.pan = struct.unpack_from('<2b', data, e + 0x04)
             nlfo = data[e + 0x0B]
             prog.splits = []
-            so = e + 0x10 + nlfo * 0x10 + 0x10
+            so = e + 0x10 + nlfo * 0x10 + 0x10 # split table follows the 0x10 header and LFO entries
             for k in range(nsplits):
                 base_s = so + k * 0x30
                 sp = Split()

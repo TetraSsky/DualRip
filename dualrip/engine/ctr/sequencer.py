@@ -1,13 +1,8 @@
-"""3DS CSEQ sequencer: opcode grammar, CseqPlayer and CseqTrack interpreter."""
+"""3DS CSEQ sequencer and command interpreter."""
 
 import math
 
-from .cprims import (
-    AMPL_K, AMPL_THRESHOLD,
-    CS_NONE, CS_START, CS_ATTACK, CS_DECAY, CS_SUSTAIN, CS_RELEASE,
-    TS_NOTEWAIT, TS_PORTA, TS_TIE, TS_END,
-    cdiv, s8, s16, cnv_sine, cnv_attack, cnv_fall, cnv_sust, readvl, Rng,
-)
+from .cprims import AMPL_K, AMPL_THRESHOLD, CS_NONE, CS_START, CS_ATTACK, CS_DECAY, CS_SUSTAIN, CS_RELEASE, TS_NOTEWAIT, TS_PORTA, TS_TIE, TS_END, cdiv, s8, s16, cnv_sine, cnv_attack, cnv_fall, cnv_sust, readvl, Rng
 from .channel import Voice
 
 # CSEQ command argument layouts (big-endian multi-byte args)
@@ -54,25 +49,25 @@ def skip_command(blob, pos):
     """Advance past one full command, prefixes included."""
     cmd = blob[pos]
     pos += 1
-    if cmd < 0x80: # note: velocity + varlen length
+    if cmd < 0x80: # note, velocity byte and variable length
         pos += 1
         _, pos = readvl(blob, pos)
         return pos
-    if cmd == 0xA0: # random prefix: inner(no arg) + min/max s16
+    if cmd == 0xA0: # random prefix, inner command without argument, min and max s16
         pos = _skip_inner_noarg(blob, pos)
         return pos + 4
-    if cmd == 0xA1: # variable prefix: inner(no arg) + var u8
+    if cmd == 0xA1: # variable prefix, inner command without argument, variable u8
         pos = _skip_inner_noarg(blob, pos)
         return pos + 1
-    if cmd == 0xA2: # if prefix: full inner command
+    if cmd == 0xA2: # if prefix, full inner command
         return skip_command(blob, pos)
-    if cmd == 0xA3: # time prefix: full inner + s16 time
+    if cmd == 0xA3: # time prefix, full inner command, s16 time
         return skip_command(blob, pos) + 2
-    if cmd == 0xA4: # time-random prefix: full inner + min/max s16
+    if cmd == 0xA4: # time-random prefix, full inner command, min and max s16
         return skip_command(blob, pos) + 4
-    if cmd == 0xA5: # time-variable prefix: full inner + var u8
+    if cmd == 0xA5: # time-variable prefix, full inner command, variable u8
         return skip_command(blob, pos) + 1
-    if cmd == 0xF0: # extended: sub-op + type-dependent args
+    if cmd == 0xF0: # extended, sub-op and type-dependent args
         return pos + 1 + _ext_arg_size(blob[pos])
     arg = CSEQ_ARGS.get(cmd)
     if arg is None:
@@ -90,77 +85,97 @@ def skip_command(blob, pos):
         return pos + 4
     return pos
 
+# commands storing their argument as one byte
+BYTE_ARGUMENT = frozenset((0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCF, 0xD0, 0xD1, 0xD2, 0xD3, 0xD5))
+# variable writes whose result low byte depends on low bytes only
+LOW_WRITES = frozenset((0x80, 0x81, 0x82, 0x83, 0x87, 0x88, 0x89, 0x8A))
+
+def heard_variables(blob, start):
+    """Variables read on every path from start, and those seen only by their low byte, or None when a command is unknown."""
+    heard, whole, seen, todo = set(), set(), set(), [start]
+    try:
+        while todo:
+            pc, cond = todo.pop(), False
+            while 0 <= pc < len(blob) and pc not in seen:
+                seen.add(pc)
+                c = blob[pc]
+                if c == 0xA2: # both outcomes of a conditional are followed
+                    cond = True
+                    pc += 1
+                    continue
+                nxt = skip_command(blob, pc)
+                if nxt > len(blob): # command cut by the end of the data
+                    return None
+                if c in (0x88, 0x89, 0x8A): # opentrack, jump, call
+                    o = pc + (2 if c == 0x88 else 1)
+                    todo.append(blob[o] << 16 | blob[o + 1] << 8 | blob[o + 2])
+                    if c == 0x89 and not cond:
+                        break
+                elif c in (0xFD, 0xFF) and not cond:
+                    break
+                elif c == 0xF0 and 0x90 <= blob[pc + 1] <= 0x95: # comparison
+                    heard.add(blob[pc + 2])
+                    whole.add(blob[pc + 2])
+                elif c == 0xF0 and 0x80 <= blob[pc + 1] <= 0x8B and blob[pc + 1] not in LOW_WRITES:
+                    whole.add(blob[pc + 2])
+                elif c in (0xA0, 0xA1): # argument from a random draw or a variable
+                    inner, sub = blob[pc + 1], blob[pc + 2]
+                    if inner == 0xF0 and 0x90 <= sub <= 0x95:
+                        heard.add(blob[pc + 3])
+                        whole.add(blob[pc + 3])
+                    if inner == 0xF0 and 0x80 <= sub <= 0x8B and sub not in LOW_WRITES:
+                        whole.add(blob[pc + 3])
+                    if c == 0xA1 and not (inner == 0xF0 and sub == 0xE0): # usercall value leaves the sequence
+                        v = blob[_skip_inner_noarg(blob, pc + 1)]
+                        heard.add(v)
+                        if inner not in BYTE_ARGUMENT:
+                            whole.add(v)
+                elif c == 0xA5: # time from a variable
+                    heard.add(blob[nxt - 1])
+                    whole.add(blob[nxt - 1])
+                pc = nxt
+                cond = False
+    except (IndexError, ValueError):
+        return None
+    return frozenset(heard), frozenset(heard - whole)
+
 def _ext_arg_size(sub):
     """Argument byte count of an extended (0xF0) sub-command."""
-    if 0x80 <= sub <= 0x95: # variable ops / comparisons: u8 + s16
+    if 0x80 <= sub <= 0x95: # variable ops and comparisons, u8 and s16
         return 3
     if 0xA0 <= sub <= 0xB1: # mod2-4 u8 params
         return 1
-    if 0xE0 <= sub <= 0xE6: # usercall / mod delays-periods: s16
+    if 0xE0 <= sub <= 0xE6: # usercall and mod delays and periods, s16
         return 2
     raise ValueError('unknown extended sub-command %#04x' % sub)
 
 def _skip_inner_noarg(blob, pos):
-    """Skip an inner command in no-parameter mode, only its fixed lead bytes."""
+    """Position after an inner command in no-parameter mode, lead bytes only."""
     cmd = blob[pos]
     pos += 1
     if cmd < 0x80:
-        return pos + 1 # velocity still read
+        return pos + 1 # velocity byte is still read
     if cmd == 0x88:
-        return pos + 1 # track number still read
+        return pos + 1 # track number is still read
     if cmd == 0xF0:
         sub = blob[pos]
         pos += 1
         if 0x80 <= sub <= 0x95:
-            pos += 1 # variable index still read
+            pos += 1 # variable index is still read
         return pos
     return pos
-
-def disassemble(blob, pos, out=None, follow=True):
-    """Decode commands from pos until Fin, collecting (offset, text)."""
-    lines = [] if out is None else out
-    seen = set()
-    stack = [pos]
-    while stack:
-        p = stack.pop()
-        while p not in seen and 0 <= p < len(blob):
-            seen.add(p)
-            cmd = blob[p]
-            np = skip_command(blob, p)
-            if cmd < 0x80:
-                txt = 'note %d vel %d len %s' % (cmd, blob[p + 1], readvl(blob, p + 2)[0])
-            elif cmd == 0x88:
-                t = blob[p + 1]
-                dest = (blob[p + 2] << 16) | (blob[p + 3] << 8) | blob[p + 4]
-                txt = 'opentrack %d -> %#x' % (t, dest)
-                if follow:
-                    stack.append(dest)
-            elif cmd in (0x89, 0x8A):
-                dest = (blob[p + 1] << 16) | (blob[p + 2] << 8) | blob[p + 3]
-                txt = '%s %#x' % (CSEQ_NAMES[cmd], dest)
-                if follow:
-                    stack.append(dest)
-            else:
-                txt = CSEQ_NAMES.get(cmd, '?%02x' % cmd)
-            lines.append((p, txt))
-            if cmd == 0xFF:
-                break
-            p = np
-    return lines
 
 class CseqPlayer:
     """CSEQ player."""
 
     NUM_VOICES = 24
 
-    def __init__(self, blob, bank_lookup, out_rate, channel_prio=64, loop_passes=1, base_vol=127, effects=None):
+    def __init__(self, blob, bank_lookup, out_rate, channel_prio=64, loop_passes=1, base_vol=127):
         self.blob = blob
-        self.bank_lookup = bank_lookup # (bank_no, program, key, vel) -> (VelRegion, Cwav)
+        self.bank_lookup = bank_lookup # (bank_no, program, key, vel) to (VelRegion, Cwav)
         self.rate = out_rate
         self.channel_prio = channel_prio
         self.baseVol = cnv_sust(base_vol) # entry volume, dB
-        # aux buses by id
-        self.effects = effects or {}
         self.loop_passes = loop_passes
         self.loop_detected = False
         self.loop_start_sample = None
@@ -229,8 +244,7 @@ class CseqPlayer:
         self.run()
 
     def all_tracks_ended(self):
-        return all(self.tracks[i].state[TS_END] or self.tracks[i].stuck
-                   for i in self.active)
+        return all(self.tracks[i].state[TS_END] or self.tracks[i].stuck for i in self.active)
 
     def any_voice_active(self):
         return any(v.state != CS_NONE for v in self.voices)
@@ -291,14 +305,14 @@ class CseqPlayer:
         ratio = math.pow(2.0, totalAdj / 768.0) if totalAdj else 1.0
         v.inc = v.base_rate * v.pitch_mul * ratio / self.rate
 
-        # volume in continuous dB
+        # volume in dB
         totalVol = (v.ampl >> 7) + v.ext_ampl + v.velocity + v.region_vol
         if bMod and v.modType == 1:
             totalVol += modParam
         totalVol = max(-AMPL_K, min(0, totalVol))
         amp = math.pow(10.0, totalVol / 160.0)
         v.vol = int(amp * (1 << 20))
-        # pan law: center 64 is full both sides, off-center attenuates the far side
+        # pan 64 is centered, the far side is attenuated off-center
         pan = v.pan + v.ext_pan
         if bMod and v.modType == 2:
             pan += modParam
@@ -307,16 +321,15 @@ class CseqPlayer:
         v.vol_r = amp if pan >= 64 else amp * pan / 64.0
 
     def generate(self, n, produce=True):
-        """Mix n samples from all active voices, splitting over aux buses when effects are set."""
-        fx = self.effects
+        """Left and right sample lists of n samples from the active voices."""
         out_l = [0.0] * n if produce else None
         out_r = [0.0] * n if produce else None
-        aux = {k: ([0.0] * n, [0.0] * n) for k in fx} if produce else {}
         for v in self.voices:
             if v.state == CS_NONE or v.inc <= 0:
                 continue
-            # an endless note plays one pass of its looped sample, then stops
-            cut_at_wrap = v.noteLength <= 0 and CS_ATTACK <= v.state <= CS_SUSTAIN
+            # endless note plays one more pass once its track can no longer drive it
+            trk = self.tracks[v.trackId] if 0 <= v.trackId < 16 else None
+            cut_at_wrap = v.noteLength <= 0 and CS_ATTACK <= v.state <= CS_SUSTAIN and (trk is None or trk.state[TS_END] or trk.stuck or trk.waitChn)
             smp = v.samples
             ln = len(smp)
             pos = v.pos
@@ -336,17 +349,6 @@ class CseqPlayer:
                 continue
             vl = v.vol_l
             vr = v.vol_r
-            if fx:
-                gm = v.send_main
-                targets = [(out_l, out_r, vl * gm, vr * gm)]
-                if 'a' in fx and v.send_a > 1e-5:
-                    al, ar = aux['a']
-                    targets.append((al, ar, vl * v.send_a, vr * v.send_a))
-                if 'b' in fx and v.send_b > 1e-5:
-                    bl, br = aux['b']
-                    targets.append((bl, br, vl * v.send_b, vr * v.send_b))
-            else:
-                targets = [(out_l, out_r, vl, vr)]
             for i in range(n):
                 if pos >= ln:
                     if v.loop and not cut_at_wrap:
@@ -361,25 +363,18 @@ class CseqPlayer:
                 s0 = smp[ip]
                 s1 = smp[ip + 1] if ip + 1 < ln else (smp[ls] if v.loop else 0)
                 s = s0 + (s1 - s0) * frac
-                for tl, tr, gl, gr in targets:
-                    tl[i] += s * gl
-                    tr[i] += s * gr
+                out_l[i] += s * vl
+                out_r[i] += s * vr
                 pos += inc
             v.pos = pos
             if v.dead_wrap:
                 v.kill()
-        for k, eff in fx.items():
-            al, ar = aux[k]
-            wl, wr = eff.process(al, ar)
-            ret = eff.ret
-            for i in range(n):
-                out_l[i] += wl[i] * ret
-                out_r[i] += wr[i] * ret
         self.now_sample += n
         return out_l, out_r
 
 class CseqTrack:
     """One CSEQ track."""
+
     def __init__(self, ply, num):
         self.ply = ply
         self.num = num
@@ -411,9 +406,6 @@ class CseqTrack:
         self.modSpeed = 16
         self.modRange = 1
         self.modDelay = 0
-        self.mainsend = 127
-        self.fxsend_a = 0
-        self.fxsend_b = 0
         self.lastCmp = True
         self.waitChn = False
         self.stuck = False
@@ -479,7 +471,7 @@ class CseqTrack:
         v.org_key = region.org_key
         v.velocity = cnv_sust(vel)
         v.region_vol = cnv_sust(region.volume)
-        v.pan = region.pan - 64 # region pan is 0..127, center 64
+        v.pan = region.pan - 64 # region pan is 0 to 127 with 64 as center
         v.modDelayCnt = 0
         v.modCounter = 0
         v.noteLength = length
@@ -529,10 +521,6 @@ class CseqTrack:
         v.modDepth = self.modDepth
         v.modRange = self.modRange
         v.modDelay = self.modDelay
-        # bus send gains, applied only when effects are configured
-        v.send_main = 10.0 ** (cnv_sust(self.mainsend) / 160.0)
-        v.send_a = 10.0 ** (cnv_sust(self.fxsend_a) / 160.0)
-        v.send_b = 10.0 ** (cnv_sust(self.fxsend_b) / 160.0)
 
     def update_porta(self, v, gate):
         v.manualSweep = False
@@ -583,7 +571,7 @@ class CseqTrack:
                     return
             self.waitChn = False
         if self.wait < 0:
-            # uninitialized runtime length = mark idle
+            # negative wait marks the track as stuck
             self.stuck = True
             return
         if self.wait:
@@ -598,7 +586,7 @@ class CseqTrack:
                 self.state[TS_END] = True
                 return
             if self.pending_skip and self.pos == self.pending_skip[1]:
-                # ramp payload of a time prefix, after its inner command ran
+                # ramp payload of a time prefix
                 self.pos += self.pending_skip[0]
                 self.pending_skip = None
             if self.over_active:
@@ -627,7 +615,7 @@ class CseqTrack:
                 self.wait = self.ovalvl()
             elif cmd == 0x81:
                 prg = self.ovalvl()
-                self.patch = prg & 0x7F
+                self.patch = prg & 0xFF
                 if prg >> 8:
                     self.bank_no = (prg >> 8) & 3
             elif cmd == 0x88:
@@ -658,6 +646,7 @@ class CseqTrack:
                     self.pos = self.stack.pop()[1]
             elif cmd == 0xFF:
                 self.state[TS_END] = True
+                self.release_all()
                 return
             elif cmd == 0xFE:
                 self.read16() # alloc track mask
@@ -708,7 +697,7 @@ class CseqTrack:
                 self.pitchBendRange = self.read8()
                 self.push_params()
             elif cmd == 0xC6:
-                # priority = player base + track value, same allocation formula as the DS driver
+                # same allocation formula as the DS driver
                 self.prio = (ply.channel_prio + self.read8()) & 0xFF
             elif cmd == 0xC7:
                 self.state[TS_NOTEWAIT] = bool(self.read8())
@@ -753,17 +742,8 @@ class CseqTrack:
             elif cmd == 0xB6:
                 self.bank_no = self.oval8() & 3
             elif cmd in (0xD9, 0xDA, 0xDB): # fxsend_a / fxsend_b / mainsend
-                val = self.oval8()
-                if ply.effects:
-                    if cmd == 0xD9:
-                        self.fxsend_a = val
-                    elif cmd == 0xDA:
-                        self.fxsend_b = val
-                    else:
-                        self.mainsend = val
-                    self.push_params()
-                else:
-                    ply.note_unapplied(CSEQ_NAMES[cmd])
+                self.oval8()
+                ply.note_unapplied(CSEQ_NAMES[cmd])
             elif cmd in (0xA0, 0xA1): # random / variable prefixes
                 self.over_cmd = self.read8()
                 self.over_sub = None
@@ -778,11 +758,11 @@ class CseqTrack:
                     hi = s16(self.read16())
                     span = hi - lo + 1
                     if span == 0:
-                        # empty range (max == min-1): div-by-zero on hardware, pick min
+                        # empty range divides by zero on hardware, the minimum is used
                         self.ply.note_unapplied('_r_span0')
                         self.over_value = lo
                     else:
-                        # C-truncated modulo, not Python %, differs when max < min
+                        # modulo truncates toward zero, unlike Python %
                         r = self.ply.rng.calc()
                         self.over_value = (r - cdiv(r, span) * span) + lo
                 else:
@@ -793,7 +773,7 @@ class CseqTrack:
                 if not self.lastCmp:
                     self.pos = skip_command(blob, self.pos)
             elif cmd in (0xA3, 0xA4, 0xA5): # time prefixes
-                # ramp prefixes: apply the inner command instantly, drop the ramp payload
+                # ramp prefixes, inner command applied instantly, ramp payload dropped
                 self.ply.note_unapplied(CSEQ_NAMES[cmd])
                 inner_end = skip_command(blob, self.pos)
                 self.pending_skip = ({0xA3: 2, 0xA4: 4, 0xA5: 1}[cmd], inner_end)
@@ -804,7 +784,7 @@ class CseqTrack:
                 else:
                     sub = self.read8()
                 if not 0x80 <= sub <= 0x95:
-                    # mod2-4 / usercall: consume args, count as unapplied
+                    # mod2 to mod4 and usercall, arguments consumed, counted as unapplied
                     if not self.over_active:
                         self.pos += _ext_arg_size(sub)
                     self.ply.note_unapplied('ext_%02x' % sub)
@@ -840,12 +820,7 @@ class CseqTrack:
                 elif sub == 0x8B:
                     var = s16(var % val) if val else var
                 elif 0x90 <= sub <= 0x95:
-                    self.lastCmp = (var == val if sub == 0x90 else
-                        var >= val if sub == 0x91 else
-                        var > val if sub == 0x92 else
-                        var <= val if sub == 0x93 else
-                        var < val if sub == 0x94 else
-                        var != val)
+                    self.lastCmp = (var == val if sub == 0x90 else var >= val if sub == 0x91 else var > val if sub == 0x92 else var <= val if sub == 0x93 else var < val if sub == 0x94 else var != val)
                     var = None
                 else:
                     self.ply.note_unapplied('ext_%02x' % sub)
