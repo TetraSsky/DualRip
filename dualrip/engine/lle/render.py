@@ -7,10 +7,25 @@ import struct
 import numpy as np
 
 from ..period import Passes, Repetition, loop_end
+from .cpu import CpuError
 from .driver import Driver, SHARED, DATA
 from .mixer import Voice
 from ..sdat.cprims import SECONDS_PER_CLOCK, cnv_scale
 from ..sdat.sequencer import Track, sequence_variables
+
+def _byte(mem, a):
+    """Byte at a, 0 where nothing is mapped."""
+    try:
+        return mem.ld8(a)
+    except CpuError:
+        return 0
+
+def _word(mem, a):
+    """Word at a, 0 where nothing is mapped."""
+    try:
+        return mem.ld32(a)
+    except CpuError:
+        return 0
 
 # work area layout: voices, then players, then tracks
 PLAYER_SIZE, TRACK_SIZE, VOICE_SIZE = 0x24, 0x40, 0x54
@@ -214,9 +229,9 @@ class LleRenderer:
             b = bytearray(mem.read(self.tracks_at + t * TRACK_SIZE, TRACK_SIZE))
             # goto chains are followed, the jump takes no time
             pos, base, seen = struct.unpack_from('<I', b, TRACK_POS)[0], struct.unpack_from('<I', b, TRACK_BASE)[0], set()
-            while mem.ld8(pos) == 0x94 and pos not in seen:
+            while _byte(mem, pos) == 0x94 and pos not in seen:
                 seen.add(pos)
-                pos = base + (mem.ld32(pos + 1) & 0xFFFFFF)
+                pos = (base + (_word(mem, pos + 1) & 0xFFFFFF)) & 0xFFFFFFFF
             struct.pack_into('<I', b, TRACK_POS, pos)
             for i in range(b[TRACK_DEPTH], 3):
                 b[TRACK_STACK + 4 * i:TRACK_STACK + 4 * i + 4] = bytes(4)
