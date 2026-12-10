@@ -18,7 +18,7 @@ IMA_STEP_TABLE = (
 )
 
 def decode_adpcm(raw):
-    """Decode an IMA-ADPCM block to int32 samples."""
+    """int32 samples decoded from an IMA-ADPCM block."""
     pred = struct.unpack_from('<h', raw, 0)[0]
     index = min(struct.unpack_from('<H', raw, 2)[0], 88)
     n = len(raw) - 4
@@ -58,9 +58,7 @@ class Swav:
     __slots__ = ('waveType', 'loop', 'sampleRate', 'time', 'loopStart', 'length', 'data')
 
     def __init__(self, data, off):
-        self.waveType, self.loop, self.sampleRate, self.time, loopOffset, nonLoopLength = (
-            struct.unpack_from('<BBHHHI', data, off)
-        )
+        self.waveType, self.loop, self.sampleRate, self.time, loopOffset, nonLoopLength = struct.unpack_from('<BBHHHI', data, off)
         size = (loopOffset + nonLoopLength) * 4
         raw = bytes(data[off + 12 : off + 12 + size])
         if self.waveType == 0: # PCM8
@@ -81,7 +79,7 @@ class Swav:
         return self
 
 def parse_swar(data):
-    """Parse an SWAR blob into a list of Swav."""
+    """List of Swav parsed from an SWAR blob."""
     count = struct.unpack_from('<I', data, NNS_RECORD_COUNT_OFF)[0]
     offs = struct.unpack_from('<%dI' % count, data, NNS_RECORD_TABLE_OFF)
     return [Swav(data, off) for off in offs]

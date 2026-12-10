@@ -1,4 +1,4 @@
-"""3DS CSAR facade: exposes a ROM or loose .bcsar as sound folders."""
+"""Access to 3DS sound archives in a ROM or as loose .bcsar files."""
 
 from __future__ import annotations
 import os
@@ -9,15 +9,14 @@ from .csar import Csar, CtrSoundEntry, safe
 from .rom import open_romfs, romfs_walk
 from ...engine.ctr import render_entry, render_wsd
 
-# CSAR detail kind -> short label
+# short label per detail kind
 KIND_LABEL = {'sequence': 'seq', 'wave': 'wsd', 'stream': 'strm'}
-KIND_TITLE = {
-    'seq': 'Sequence sound (CSEQ)',
-    'wsd': 'Wave sound (CWSD)',
-    'strm': 'Stream (BCSTM)',
-}
+KIND_TITLE = {'seq': 'Sequence sound (CSEQ)', 'wsd': 'Wave sound (CWSD)', 'strm': 'Stream (BCSTM)'}
 
-def _csar_archives(reader, romfs, csar_paths, rom_name):
+def _csar_archives(reader, romfs, csar_paths, rom_path):
+    rom_name = os.path.basename(rom_path)
+    from ...engine.lle3ds import RomProgram
+    program = RomProgram(rom_path, reader) # one program shared by all archives of the ROM
     ext_groups = []
     for p in romfs_walk(romfs):
         if p.lower().endswith('.bcgrp'):
@@ -28,33 +27,30 @@ def _csar_archives(reader, romfs, csar_paths, rom_name):
         with romfs.open(p) as f:
             data = f.read()
         label = rom_name if len(csar_paths) == 1 else f'{rom_name} [{os.path.basename(p)}]'
-        archives.append(CtrArchive(
-            data, ext_groups, label,
-            romfs=romfs, reader=reader, csar_dir=os.path.dirname(p),
-        ))
+        archives.append(CtrArchive(data, ext_groups, label, romfs=romfs, reader=reader, csar_dir=os.path.dirname(p), program=program))
     return archives
 
 def find_csars_in_rom(rom_path, boot9=None):
-    """One CtrArchive per .bcsar in a ROM, boot9 required for encrypted images."""
+    """List of CtrArchive objects for the .bcsar files of a ROM."""
     reader, romfs = open_romfs(rom_path, boot9=boot9)
     csar_paths = [p for p in romfs_walk(romfs) if p.lower().endswith('.bcsar')]
     if not csar_paths:
         raise ValueError(f'No .bcsar sound archive found in {rom_path!r}')
-    return _csar_archives(reader, romfs, csar_paths, os.path.basename(rom_path))
+    return _csar_archives(reader, romfs, csar_paths, rom_path)
 
 def open_ctr_rom(rom_path, boot9=None):
-    """CtrArchive list: the ROM's .bcsar archives or a loose-stream archive."""
+    """List of CtrArchive objects for a ROM, from its .bcsar files or loose streams."""
     reader, romfs = open_romfs(rom_path, boot9=boot9)
     csar_paths = [p for p in romfs_walk(romfs) if p.lower().endswith('.bcsar')]
     if csar_paths:
-        return _csar_archives(reader, romfs, csar_paths, os.path.basename(rom_path))
+        return _csar_archives(reader, romfs, csar_paths, rom_path)
     streams = [p for p in romfs_walk(romfs) if p.lower().endswith('.bcstm')]
     if not streams:
         raise ValueError(f'No .bcsar archive or .bcstm stream found in {rom_path!r}')
     return [CtrArchive.from_streams(streams, os.path.basename(rom_path), romfs, reader)]
 
 def open_bcsar(path):
-    """Open a loose .bcsar, reading .bcgrp groups from a sibling extData/ dir."""
+    """CtrArchive of a loose .bcsar file, with .bcgrp groups from its extData folder."""
     with open(path, 'rb') as f:
         data = f.read()
     csar_dir = os.path.dirname(os.path.abspath(path))
@@ -80,15 +76,19 @@ def _counting_lookup(lookup, stats):
 class CtrArchive:
     """Parsed CSAR with group variants and a render context."""
 
-    def __init__(self, csar_data, ext_groups, label, romfs=None, reader=None, csar_dir=None):
+    def __init__(self, csar_data, ext_groups, label, romfs=None, reader=None, csar_dir=None, program=None):
         self.label = label
+        self._program = program
+        self._ext_groups = ext_groups
+        self._files = None
+        self._learnt = False # set after the driver has played the sequences
         self._romfs = romfs
         self._reader = reader # keeps the reader's file handles alive
         self._csar_dir = csar_dir or ''
         self.csar = Csar(csar_data)
         self.group_variants = cseq.build_group_variants(self.csar, ext_groups)
         self.ctx = cseq.SoundContext(self.csar, self.group_variants)
-        self.unapplied = {} # parsed-but-unapplied command counts
+        self.unapplied = {} # counts of commands parsed but not applied
 
         group_of = {}
         for gi, (first, last, gname) in enumerate(self.csar.sound_groups):
@@ -125,9 +125,10 @@ class CtrArchive:
 
     @classmethod
     def from_streams(cls, stream_paths, label, romfs, reader):
-        """CtrArchive backed by loose RomFS .bcstm streams with no CSAR index."""
+        """CtrArchive over loose .bcstm streams without a CSAR index."""
         self = cls.__new__(cls)
         self.label = label
+        self._program = None
         self._romfs = romfs
         self._reader = reader
         self._csar_dir = ''
@@ -147,7 +148,7 @@ class CtrArchive:
             s.kind = 'stream'
             s.file_id = -1
             s.player_id = -1
-            s.volume = None # a loose stream carries no volume field
+            s.volume = None # loose streams have no volume field
             self.sounds.append(s)
             self._stream_paths[i] = path
         self.folders = OrderedDict()
@@ -188,7 +189,7 @@ class CtrArchive:
         return None
 
     def stream_dir(self, index):
-        """RomFS folder holding a loose stream, empty when the archive is CSAR-backed."""
+        """RomFS folder of a loose stream, empty for CSAR-backed archives."""
         path = self._stream_paths.get(index)
         return os.path.dirname(path) if path else ''
 
@@ -210,7 +211,7 @@ class CtrArchive:
         return (cstm.CODEC_NAMES.get(info.codec, str(info.codec)), info.num_channels, info.sample_rate)
 
     def _read_stream_file(self, rel):
-        """Read an external stream file (RomFS path relative to the CSAR)"""
+        """Bytes of an external stream file, given as a path relative to the CSAR."""
         path = (self._csar_dir + '/' + rel) if self._csar_dir else rel
         if self._romfs is not None:
             with self._romfs.open(path) as f:
@@ -219,7 +220,7 @@ class CtrArchive:
             return f.read()
 
     def count_unused(self, members):
-        """Sounds whose sequence body holds nothing but its terminator."""
+        """Number of sequence sounds whose body holds only the terminator."""
         blobs = {}
         unused = 0
         for s in members:
@@ -229,18 +230,64 @@ class CtrArchive:
                 if s.file_id not in blobs:
                     blobs[s.file_id] = cseq.parse_cseq(self.ctx.file_bytes(s.file_id, 'seq'))[0]
             except (LookupError, ValueError):
-                continue # ambiguous = leave the slot uncounted
+                continue # ambiguous file, not counted
             blob = blobs[s.file_id]
             if blob[s.start_offset:s.start_offset + 1] == bytes((cseq.CSEQ_FIN,)):
                 unused += 1
         return unused
+
+    def may_use_driver(self):
+        """Whether the archive may use the game's own driver."""
+        p = self._program
+        return p is not None and not (p.done and p.program is None)
+
+    def driver(self):
+        """The game's own driver program, or None."""
+        return self._program.get() if self._program is not None else None
+
+    def _render_lle(self, s):
+        """Sequence rendered by the game's driver as (rate, chans, loop), or None."""
+        program = self.driver()
+        if program is None:
+            return None
+        self._learn_driver(program)
+        return self._render_with(program, s)
+
+    def _learn_driver(self, program):
+        """Plays the sequences in index order until the driver knows what it needs."""
+        if self._learnt:
+            return
+        self._learnt = True
+        seqs = sorted({s.index: s for s in self.sounds if KIND_LABEL[s.kind] == 'seq'}.items())
+        for _index, s in seqs:
+            if program.knows_driver():
+                return
+            self._render_with(program, s, learn=True)
+
+    def _render_with(self, program, s, learn=False):
+        from ...engine.lle3ds import RATE, SoundFiles
+        if self._files is None:
+            groups = []
+            for gfid, gname in self.csar.groups:
+                blob = self.csar.file_data(gfid)
+                if blob:
+                    groups.append((gname or 'group_%d' % gfid, blob))
+            self._files = SoundFiles(self, groups + list(self._ext_groups))
+        plan = self._files.plan(s)
+        if plan is None:
+            return None # ambiguous or missing file
+        try:
+            audio, loop, _looped = program.render(s.index, self.csar.data, *plan, learn=learn)
+        except RuntimeError:
+            return None
+        return RATE, [audio[:, 0].tolist(), audio[:, 1].tolist()], loop
 
     def sequence_blob(self, s):
         """Parsed CSEQ events blob of one sequenced sound."""
         return cseq.parse_cseq(self.ctx.file_bytes(s.file_id, 'seq'))[0]
 
     def set_prefer_group(self, name):
-        """Resolve ambiguous per-group variants towards the group for which label contains name."""
+        """Sets the group whose label contains name as preferred for ambiguous variants."""
         self.ctx = cseq.SoundContext(self.csar, self.group_variants, name or None)
 
     def sequence_lookup(self, s):
@@ -248,19 +295,32 @@ class CtrArchive:
         return self.ctx.make_lookup(s.bank_ids)
 
     def stream_info(self, s):
-        """Parsed header of a streamed sound (codec, channels, rate, samples, loop)."""
+        """Parsed header of a streamed sound."""
         return cstm.StreamInfo(self._stream_bytes(s))
 
     def stream_channels(self, s):
-        """Channel count of a streamed sound, read from its header."""
+        """Channel count of a streamed sound."""
         return cstm.StreamInfo(self._stream_bytes(s)).num_channels
 
     def stream_layers(self, s):
-        """Stereo layers of a streamed sound: one pair per layer, in channel order."""
+        """Number of stereo layers of a streamed sound."""
         return max(1, self.stream_channels(s) // 2)
 
+    def _render_engine(self, s, rate, stats=None, counted=True):
+        """Sound rendered by the engine renderer as (native_rate, chans, loop)."""
+        blob, _labels = cseq.parse_cseq(self.ctx.file_bytes(s.file_id, 'seq'))
+        lookup = self.ctx.make_lookup(s.bank_ids)
+        if stats is not None:
+            # start offset may point at a bare terminator
+            stats['body empty'] = 1 if blob[s.start_offset:s.start_offset + 1] == bytes((cseq.CSEQ_FIN,)) else 0
+            lookup = _counting_lookup(lookup, stats)
+        chans, loop, unapplied = render_entry(blob, s.start_offset, lookup, rate, s.channel_prio or 64, base_vol=s.volume)
+        for k, v in unapplied.items() if counted else ():
+            self.unapplied[k] = self.unapplied.get(k, 0) + v
+        return rate, chans, loop
+
     def render(self, s, rate, stats=None, layer=None):
-        """Render one sound to (native_rate, chans, loop); stats collects silent-entry facts."""
+        """Sound rendered as (native_rate, chans, loop)."""
         kind = KIND_LABEL[s.kind]
         if kind == 'strm':
             data = self._stream_bytes(s)
@@ -271,18 +331,13 @@ class CtrArchive:
                 chans = chans[2 * layer:2 * layer + 2]
             return info.sample_rate, chans, loop
         if kind == 'seq':
-            blob, _labels = cseq.parse_cseq(self.ctx.file_bytes(s.file_id, 'seq'))
-            lookup = self.ctx.make_lookup(s.bank_ids)
-            if stats is not None:
-                # a sound can point at a bare fin: an entry point with no events
-                stats['body empty'] = 1 if blob[s.start_offset:s.start_offset + 1] == bytes((cseq.CSEQ_FIN,)) else 0
-                lookup = _counting_lookup(lookup, stats)
-            chans, loop, unapplied = render_entry(
-                blob, s.start_offset, lookup, rate,
-                s.channel_prio or 64, base_vol=s.volume)
-            for k, v in unapplied.items():
-                self.unapplied[k] = self.unapplied.get(k, 0) + v
-            return rate, chans, loop
+            lle = self._render_lle(s)
+            if lle is not None:
+                if stats is not None and not any(any(c) for c in lle[1]):
+                    # silent render, the engine renderer records the reason
+                    self._render_engine(s, rate, stats, counted=False)
+                return lle
+            return self._render_engine(s, rate, stats)
         item = cwsd.Cwsd(self.ctx.file_bytes(s.file_id, 'wsd'))
         chans = render_wsd(self.ctx, item, s.wsd_index, rate, s.volume)
         return rate, chans, None

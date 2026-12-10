@@ -12,10 +12,7 @@ from .formats.sdat import SdatFile, find_sdats_in_rom
 def _print_summary(summary, note_hint=''):
     if summary['note']:
         print(f"note: {summary['note']}{note_hint}")
-    line = (
-        f"-> {summary['ok'] + summary['loop']} WAV written "
-        f"({summary['loop']} looping), {summary['empty']} empty"
-    )
+    line = f"-> {summary['ok'] + summary['loop']} WAV written ({summary['loop']} looping), {summary['empty']} empty"
     if summary['error']:
         line += f", {summary['error']} ERRORS (see manifest.csv)"
     print(line)
@@ -51,13 +48,17 @@ def _run_nds(args):
             print(f'{os.path.basename(args.file)} contains {len(sdats)} SDAT files. Use --archive-index to pick one:')
             for i, s in enumerate(sdats):
                 size_kb = s['size'] / 1024
-                print(f'[{i}] {size_kb:.0f} KB — {s["seqarcs"]} SSAR, {s["sseqs"]} SSEQ, {s["banks"]} SBNK, {s["swars"]} SWAR')
+                print(f'[{i}] {size_kb:.0f} KB — {s["seqarcs"]} SSAR, {s["sseqs"]} SSEQ, {s["strms"]} STRM, {s["banks"]} SBNK, {s["swars"]} SWAR')
             return 1
         label = os.path.basename(args.file)
         if len(sdats) > 1:
             label += f'[SDAT #{chosen["index"]}]'
-        sdat = SdatFile.from_bytes(chosen['data'], label=label)
+        sdat = SdatFile.from_bytes(chosen['data'], label=label, program=chosen['program'])
         print(f'Using SDAT #{chosen["index"]} ({chosen["size"]/1024:.0f} KB) from {os.path.basename(args.file)}')
+        if sdat.program is not None:
+            print("sound driver: the ROM's own, run to render")
+        else:
+            print('sound driver: not found in the ROM, rendered by the engine')
     else:
         sdat = SdatFile(args.file)
 
@@ -87,18 +88,7 @@ def _run_nds(args):
     for arc_id in arc_ids:
         seqarc = sdat.seqarc(arc_id)
         print(f'=== {seqarc.name}: {len(seqarc.entries)} sounds')
-        _print_summary(
-            rip_archive(
-                sdat,
-                arc_id,
-                args.out,
-                rate=args.rate,
-                override_map=override,
-                only=only,
-                progress=_progress,
-            ),
-            note_hint=' (--bank-map overrides this)',
-        )
+        _print_summary(rip_archive(sdat, arc_id, args.out, rate=args.rate, override_map=override, only=only, progress=_progress), note_hint=' (--bank-map overrides this)')
 
     if args.sequence is not None:
         if len(args.sequence) == 1 and args.sequence[0] == 'all':
@@ -106,17 +96,7 @@ def _run_nds(args):
         else:
             seq_ids = [int(x) for x in args.sequence]
         print(f'=== SSEQ (music): {len(seq_ids)} sequences')
-        _print_summary(
-            rip_sequences(
-                sdat,
-                seq_ids,
-                args.out,
-                rate=args.rate,
-                override_map=override,
-                progress=_progress,
-            ),
-            note_hint=' (--bank-map overrides this)',
-        )
+        _print_summary(rip_sequences(sdat, seq_ids, args.out, rate=args.rate, override_map=override, progress=_progress), note_hint=' (--bank-map overrides this)')
 
     if args.stream is not None:
         if len(args.stream) == 1 and args.stream[0] == 'all':
@@ -128,7 +108,7 @@ def _run_nds(args):
     return 0
 
 def _open_ctr(path, index, boot9=None):
-    """Open a 3DS ROM or loose .bcsar, returns one CtrArchive or None."""
+    """CtrArchive opened from a 3DS ROM or .bcsar file, or None if no single archive is selected."""
     if path.lower().endswith('.bcsar'):
         return open_bcsar(path)
     archives = open_ctr_rom(path, boot9=boot9)
@@ -192,7 +172,7 @@ def _run_ctr(args):
                 if over:
                     bad.append(f'{s.name} has {n} layer(s)')
             if bad:
-                print(f'error: layer {layer_sel} out of range: {"; ".join(bad[:4])}')
+                print(f'error: layer {layer_sel} out of range: {", ".join(bad[:4])}')
                 return 1
             layers = {s.index: layer_sel for s in chosen}
         _print_summary(rip_ctr_folder(archive, folder, args.out, rate=args.rate, only=only, layers=layers, stream_mode=args.stream_mode, all_groups=args.group_all, progress=_progress))
@@ -208,8 +188,7 @@ def _run_dse(args, archive):
 
     if args.list:
         c = archive.counts()
-        print(f'{archive.label}: {len(archive.sounds)} sounds '
-              f'({c["seq"]} SMDL, {c["sfx"]} SEDL, {c["stream"]} SADL)')
+        print(f'{archive.label}: {len(archive.sounds)} sounds ({c["seq"]} SMDL, {c["sfx"]} SEDL, {c["stream"]} SADL)')
         for folder, members in archive.folders.items():
             print(f'{folder}  ({len(members)} sounds)')
         if archive.unresolved:
@@ -218,7 +197,9 @@ def _run_dse(args, archive):
 
     rate = 32728 if args.rate == 44100 else args.rate # DSE native mixing rate
     only = set(args.only) if args.only else None
-    folder_sel = args.folder or list(archive.folders)
+    folder_sel = args.folder or ['all']
+    if len(folder_sel) == 1 and folder_sel[0] == 'all':
+        folder_sel = list(archive.folders)
     unknown = [f for f in folder_sel if f not in archive.folders]
     if unknown:
         print(f'error: unknown folder(s): {", ".join(unknown)} (see --list)')
@@ -230,33 +211,30 @@ def _run_dse(args, archive):
     return 0
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(
-        prog='dualrip',
-        description='Rip Nintendo DS SDAT (SSAR + SSEQ) or 3DS CSAR sounds to WAV — raw export, steady-state loop (2 passes), loop points in manifest + smpl chunk.',
-    )
-    ap.add_argument('--file', required=True, help='path to sound_data.sdat, a .nds ROM, a 3DS ROM (.cia/.3ds) or a .bcsar sound archive (use --archive-index to pick when it holds multiple archives)',)
-    ap.add_argument('--archive-index', type=int, default=None, metavar='N', help='index of the SDAT/CSAR inside a multi-archive file (0=first). If omitted and there are several, they are listed and the program exits.',)
-    ap.add_argument('--archive', default=None, help='NDS: SSAR index, or "all" (sound effects). Default "all" when --sequence is not given',)
-    ap.add_argument('--sequence', nargs='+', default=None, metavar='N', help='NDS: SSEQ indices, or "all" (music). Extracts music into an SSEQ/ subfolder',)
-    ap.add_argument('--stream', nargs='+', default=None, metavar='N', help='NDS: STRM indices, or "all" (streamed audio). Extracts into a STRM/ subfolder at each stream native rate',)
-    ap.add_argument('--folder', nargs='+', default=None, metavar='NAME', help='3DS: CSAR folder name(s) (see --list), or "all" (default)',)
+    ap = argparse.ArgumentParser(prog='dualrip', description='Rip Nintendo DS SDAT (SSAR + SSEQ) or 3DS CSAR sounds to WAV — raw export, loop cut once the sound repeats, loop points in manifest + smpl chunk.')
+    ap.add_argument('--file', required=True, help='path to sound_data.sdat, a .nds ROM, a 3DS ROM (.cia/.3ds) or a .bcsar sound archive (use --archive-index to pick when it holds multiple archives)')
+    ap.add_argument('--archive-index', type=int, default=None, metavar='N', help='index of the SDAT/CSAR inside a multi-archive file (0=first). If omitted and there are several, they are listed and the program exits.')
+    ap.add_argument('--archive', default=None, help='NDS: SSAR index, or "all" (sound effects). Default "all" when --sequence is not given')
+    ap.add_argument('--sequence', nargs='+', default=None, metavar='N', help='NDS: SSEQ indices, or "all" (music). Extracts music into an SSEQ/ subfolder')
+    ap.add_argument('--stream', nargs='+', default=None, metavar='N', help='NDS: STRM indices, or "all" (streamed audio). Extracts into a STRM/ subfolder at each stream native rate')
+    ap.add_argument('--folder', nargs='+', default=None, metavar='NAME', help='3DS: CSAR folder name(s) (see --list), or "all" (default)')
     ap.add_argument('--list', action='store_true', help='list archives/folders and exit without ripping')
     ap.add_argument('--out', default='DualRip_out', help='output directory')
     ap.add_argument('--rate', type=int, default=44100, help='output sample rate')
     ap.add_argument('--only', type=int, nargs='*', help='render only these entry/sound indices')
-    ap.add_argument('--bank-map', default='', help='NDS only: override bank resolution for NULL/dynamic slots, e.g. "4=32" or "4=32+33+43" (candidates tried in order, first full-coverage bank wins). Without this flag, resolution is automatic.',)
-    ap.add_argument('--group', default='', metavar='NAME', help='3DS only: when a bank or wave archive exists in several per-group variants, pick the variant whose group label contains NAME (the error message lists the candidates). Without this flag, such a sound is reported as ambiguous instead of being guessed.',)
-    ap.add_argument('--group-all', action='store_true', help='3DS only: for an ambiguous sound, write one file per candidate group (NAME__GROUP.wav) instead of failing on it.',)
-    ap.add_argument('--stream-mode', choices=('multiple', 'single', 'both'), default='multiple', help='3DS only: how a multi-channel stream is written - multiple (one WAV per stereo layer, default), single (one WAV with every channel in order) or both.',)
-    ap.add_argument('--layer', type=int, nargs='+', metavar='N', help='3DS only: export only these stereo layers (0 = c0-1, 1 = c2-3, ...) of the selected streams.',)
-    ap.add_argument('--boot9', default=None, metavar='PATH', help='3DS only: console boot ROM dump (boot9.bin), needed to open an encrypted .cia/.3ds. Decrypted ROMs open without it.',)
+    ap.add_argument('--bank-map', default='', help='NDS only: override bank resolution for NULL/dynamic slots, as "4=32" or "4=32+33+43". Candidates are tried in order, the first full-coverage bank wins. Without this flag, resolution is automatic.')
+    ap.add_argument('--group', default='', metavar='NAME', help='3DS only: when a bank or wave archive exists in several per-group variants, pick the variant whose group label contains NAME (the error message lists the candidates). Without this flag, such a sound is reported as ambiguous instead of being guessed.')
+    ap.add_argument('--group-all', action='store_true', help='3DS only: for an ambiguous sound, write one file per candidate group (NAME__GROUP.wav) instead of failing on it.')
+    ap.add_argument('--stream-mode', choices=('multiple', 'single', 'both'), default='multiple', help='3DS only: how a multi-channel stream is written - multiple (one WAV per stereo layer, default), single (one WAV with every channel in order) or both.')
+    ap.add_argument('--layer', type=int, nargs='+', metavar='N', help='3DS only: export only these stereo layers (0 = c0-1, 1 = c2-3, ...) of the selected streams.')
+    ap.add_argument('--boot9', default=None, metavar='PATH', help='3DS only: console boot ROM dump (boot9.bin), needed to open an encrypted .cia/.3ds. Decrypted ROMs open without it.')
     ap.add_argument('--version', action='version', version=f'DualRip {__version__}')
     args = ap.parse_args(argv)
 
     if args.file.lower().endswith(('.cia', '.3ds', '.bcsar')):
         return _run_ctr(args)
     if args.file.lower().endswith('.nds'):
-        # .nds holds either SDAT audio or DSE audio
+        # NDS ROMs hold either SDAT or DSE audio
         try:
             find_sdats_in_rom(args.file)
         except ValueError:

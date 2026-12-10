@@ -1,11 +1,4 @@
-"""
-DSE facade: exposes a ROM's embedded DSE audio as renderable sounds.
-
-Three renderable kinds share one archive, mirroring the CTR archive's unified sound list:
-- 'seq' (SMDL sequenced music)
-- 'sfx' (SEDL sequenced effects)
-- 'stream' (SADL streamed audio). Sequenced kinds resolve against a preset bank + sample bank and go through the DSE synth; streams are decoded directly.
-"""
+"""DSE audio of a ROM as renderable sounds: sequences, sound effects and streams."""
 
 import os
 from collections import OrderedDict
@@ -18,11 +11,11 @@ from .swdl import Swdl
 KIND_LABEL = {'seq': 'Music sequence (SMDL)', 'sfx': 'Sound effect (SEDL)', 'stream': 'Stream (SADL)'}
 
 class DseEntry:
-    """One renderable DSE sound. Sequenced kinds carry events/preset/bank"""
+    """One renderable DSE sound."""
     __slots__ = ('index', 'name', 'kind', 'tpqn', 'ntrk', 'events', 'preset', 'bank', 'bank_name', 'data', 'info')
 
 def _display_name(member_name):
-    """Human name of a DSE member: its internal name, minus the numeric container prefix"""
+    """Display name of a DSE member, without its numeric container prefix."""
     stem = os.path.splitext(os.path.basename(member_name))[0]
     parts = stem.split('_', 2)
     return parts[2] if len(parts) == 3 and parts[0].isdigit() else stem
@@ -45,7 +38,7 @@ class DseArchive:
     """Parsed DSE audio (sequences, effects, streams) resolved against banks."""
 
     def __init__(self, files, label='DSE'):
-        """files: iterable of (key, display name, bytes) for the DSE members of one ROM."""
+        """Archive built from (key, display name, bytes) tuples of one ROM's DSE members."""
         self.label = label
         self.display = {}
         swds, smds, sedls, sadls = {}, {}, {}, {}
@@ -93,7 +86,7 @@ class DseArchive:
         return i
 
     def _build_seq(self, name, data):
-        """A sequenced-music entry, or None if its banks don't resolve."""
+        """Sequenced-music entry, or None when its banks do not resolve."""
         tpqn, tracks = smdl_mod.parse_smdl(data)
         events = _flatten(tracks)
         preset = self._pair_preset(name, events)
@@ -133,7 +126,7 @@ class DseArchive:
         return out
 
     def _build_stream(self, name, data):
-        """A streamed-audio entry, or None if the header won't parse."""
+        """Stream entry, or None when the header does not parse."""
         try:
             info = sadl_mod.SadlStream(data)
         except ValueError:
@@ -146,7 +139,7 @@ class DseArchive:
         return e
 
     def _pair_preset(self, seq_name, events):
-        """The preset bank paired with a sequence, matched by name then program set."""
+        """Preset bank paired with a sequence by name, then by program set."""
         stem = os.path.splitext(os.path.basename(seq_name))[0]
         disp = _display_name(seq_name)
         key = stem.split('_', 2)[0]
@@ -161,7 +154,7 @@ class DseArchive:
         return None
 
     def _pair_bank(self, preset):
-        """The sample bank that satisfies a preset's program splits, or None if none do."""
+        """Sample bank covering a preset's program splits, or None."""
         need = _sample_ids(preset)
         full = [n for n, b in self.sample_banks.items() if need <= set(b.samples)]
         if full:
@@ -185,7 +178,7 @@ class DseArchive:
         return by
 
     def render(self, entry, rate, stats=None):
-        """Render a DSE sound to stereo int16 samples at the given rate."""
+        """Stereo int16 samples of a DSE sound at the given rate."""
         if entry.kind == 'stream':
             native_rate, stereo, loop = sadl_mod.decode(entry.data)
             return stereo, native_rate, loop
@@ -194,7 +187,7 @@ class DseArchive:
         return audio, rate, None
 
 def _rom_file_names(rom):
-    """idx -> path for every file in a .nds filesystem."""
+    """Mapping of file index to path for every file in a .nds filesystem."""
     names = {}
 
     def walk(folder, prefix=''):
@@ -208,7 +201,7 @@ def _rom_file_names(rom):
     return names
 
 def _member_key(names, idx):
-    """Unique member key for a loose file, from its whole ROM path."""
+    """Unique member key of a loose file, built from its ROM path."""
     path = names.get(idx)
     return os.path.splitext(path)[0].replace('/', '_') if path else 'member_%04d' % idx
 
@@ -232,6 +225,6 @@ def dse_files_in_rom(nds_path):
     return files
 
 def open_dse_rom(nds_path, label=None):
-    """A DseArchive built directly from a .nds ROM's embedded DSE audio."""
+    """DseArchive built from a .nds ROM's embedded DSE audio."""
     files = dse_files_in_rom(nds_path)
     return DseArchive(files, label or os.path.basename(nds_path))

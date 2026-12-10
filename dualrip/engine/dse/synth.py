@@ -1,4 +1,4 @@
-"""DSE synthesis: a sequencer driving a per-note sampler with an ADSR envelope."""
+"""Synthesis of DSE sequences, each note a sample shaped by an ADSR envelope."""
 
 import copy
 import numpy as np
@@ -46,13 +46,13 @@ ENV_32 = [
     0x00047B00, 0x7FFFFFFF]
 
 def env_ms(param, mult):
-    """Envelope duration parameter to milliseconds, scaled by the driver's multiplier."""
+    """Envelope duration of a parameter, from the 32-bit table when the multiplier is 0."""
     if mult == 0:
         return ENV_32[param & 0x7F]
     return mult * ENV_16[param & 0x7F]
 
 class Voice:
-    """One sounding note: a sample at a pitch, shaped by the ADSR envelope."""
+    """A sounding note, a sample at a pitch with an ADSR envelope."""
 
     def __init__(self, sample, split, semitones, amp, pan, out_rate):
         self.pcm = sample.pcm().astype(np.float32)
@@ -63,9 +63,9 @@ class Voice:
         self.semitones = semitones
         self.base_step = self.rate_ratio * (2.0 ** (semitones / 12.0))
         self.step = self.base_step
-        self.bend_range = 0 # split bend range
+        self.bend_range = 0
         self.pos = 0.0
-        # quadratic volume curve (driver squares combined volume)
+        # quadratic volume curve, the driver squares the combined volume
         self.amp2 = amp * amp
         self.pan_l = (127 - pan) / 128.0
         self.pan_r = pan / 128.0
@@ -152,7 +152,7 @@ class Voice:
             self.rel_level = float(self._held_level(np.array([self.epos]))[0])
 
     def skip(self, n):
-        """Advance n samples without synthesizing, with the same death rules as render."""
+        """Advances n samples without synthesis, applying the same end rules as render."""
         if self.dead:
             return
         if self.loop:
@@ -175,11 +175,11 @@ class Voice:
             self.dead = True
 
 class LiveRenderer:
-    """Resumable, seekable driver for one DSE sequence."""
+    """Resumable, seekable renderer of one DSE sequence."""
 
     TAIL_SECONDS = 1.5 # release tail after the last event
-    DRAIN_CHUNK = 0.01 # drain in 10ms blocks
-    DRAIN_CAP = 18.0 # bound on that drain
+    DRAIN_CHUNK = 0.01 # drain block length in seconds
+    DRAIN_CAP = 18.0 # drain length limit in seconds
 
     def __init__(self, events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, drain_held=False, block=1024, stats=None):
         self.events = events
@@ -197,7 +197,7 @@ class LiveRenderer:
         self.expr = [127] * ntrk
         self.pan = [64] * ntrk
         self.bend = [0] * ntrk
-        self.bend_range = [0] * ntrk # per-track override of the split bend range (opcode 0xDB)
+        self.bend_range = [0] * ntrk # per-track bend range override, opcode 0xDB
         self.bpm = 120
         self.voices = []
         self.active = {}
@@ -223,11 +223,11 @@ class LiveRenderer:
 
     @staticmethod
     def _share_memo(preset, bank):
-        """Deepcopy memo keeping the parsed preset and bank shared."""
+        """Deepcopy memo that keeps the preset and bank shared."""
         return {id(preset): preset, id(bank): bank}
 
     def snapshot(self):
-        """Restorable copy of the render state."""
+        """Snapshot of the render state as a dict."""
         state = (self.voices, self.active, self.prog, self.vol, self.expr, self.pan, self.bend, self.bend_range)
         memo = self._share_memo(self.preset, self.bank)
         for v in self.voices:
@@ -284,7 +284,7 @@ class LiveRenderer:
         return r
 
     def _pick_split(self, program, midi, vel):
-        """Preset program and split covering the note."""
+        """Program and split that cover the note, or None."""
         pr = self.preset.programs.get(program)
         if pr is None:
             return None
@@ -294,7 +294,7 @@ class LiveRenderer:
         return (pr, pr.splits[0]) if pr.splits else None
 
     def _apply_event(self):
-        """Apply the next event to the sequencer state."""
+        """Applies the next event to the sequencer state."""
         ev = self.events[self.ev_index]
         self.ev_index += 1
         kind = ev[1]
@@ -309,13 +309,13 @@ class LiveRenderer:
         elif kind == 'pan':
             self.pan[ev[2]] = ev[3]
         elif kind == 'bend':
-            # driver rescales the bend offset of every live voice of that track
+            # bend offset rescaled on every live voice of the track
             self.bend[ev[2]] = ev[3]
             for v in self.voices:
                 if v.tid == ev[2] and not v.dead:
                     v.set_bend(bend_offset_q8(v.bend_range, ev[3]) / 256.0)
         elif kind == 'bend_range':
-            # driver leaves live voices on their previous range
+            # live voices keep their previous range
             self.bend_range[ev[2]] = ev[3]
         elif kind == 'on':
             _t, _k, tid, midi, vel = ev
@@ -328,14 +328,14 @@ class LiveRenderer:
             if sample is None or sample.raw is None:
                 _count(self.stats, 'sample missing')
                 return
-            semitones = midi - sp.root_key # coarse + fine tuning
+            semitones = midi - sp.root_key # coarse and fine tuning
             amp = (vel / 127.0) * (sp.volume / 127.0 if sp.volume >= 0 else 1.0)
             amp *= (pr.volume / 127.0) * (self.vol[tid] / 127.0) * (self.expr[tid] / 127.0)
             if amp <= 0.0:
                 _count(self.stats, _mute_reason(vel, sp, pr, self.vol[tid], self.expr[tid]))
             v = Voice(sample, sp, semitones, amp, self.pan[tid], self.out_rate)
             v.tid = tid
-            # split carries the bend range (per track override when set)
+            # bend range of the split, unless the track overrides it
             v.bend_range = self.bend_range[tid] or sp.bend_range
             if self.bend[tid]:
                 v.set_bend(bend_offset_q8(v.bend_range, self.bend[tid]) / 256.0)
@@ -353,7 +353,7 @@ class LiveRenderer:
                 v.release()
 
     def _render(self, n, produce):
-        """Render or skip n samples over every live voice."""
+        """Renders or skips n samples over every live voice."""
         if produce:
             buf = np.zeros((n, 2), dtype=np.float32)
             for v in self.voices:
@@ -369,7 +369,7 @@ class LiveRenderer:
         return out
 
     def step(self, produce=True):
-        """Advance to the next block; returns an int16 (n, 2) block or None."""
+        """Advances to the next block and returns an int16 (n, 2) block or None."""
         while True:
             if self.phase == 'done':
                 self.finished = True
@@ -418,18 +418,18 @@ class LiveRenderer:
                 return out if produce else None
 
     def fast_forward_to(self, target_sample):
-        """Silent fast-forward until emitted >= target_sample or the render ends."""
+        """Advances silently until emitted reaches target_sample or the render ends."""
         while not self.finished and self.emitted < target_sample:
             self.step(produce=False)
         return self.emitted
 
 def _count(stats, reason):
-    """Count one skipped note by reason, when a sink is given."""
+    """Counts one skipped note by reason, when stats are given."""
     if stats is not None:
         stats[reason] = stats.get(reason, 0) + 1
 
 def _mute_reason(vel, split, program, track_vol, track_expr):
-    """Name the amplitude factor that silences a note."""
+    """Reason label of the amplitude factor that silences a note."""
     if vel == 0:
         return 'zero velocity'
     if split.volume == 0:
@@ -443,7 +443,7 @@ def _mute_reason(vel, split, program, track_vol, track_expr):
     return 'silent amplitude'
 
 def bend_offset_q8(range_, bend):
-    """Bend offset in 1/256 semitone, as the driver computes it: (range * bend) >> 5."""
+    """Bend offset in 1/256 semitone units for a bend value and range."""
     return (range_ * bend) >> 5
 
 def render(events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, drain_held=False, stats=None):
@@ -453,7 +453,7 @@ def render(events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, drain_h
     expr = [127] * ntrk
     pan = [64] * ntrk
     bend = [0] * ntrk
-    bend_range = [0] * ntrk # per-track override of the split bend range (opcode 0xDB)
+    bend_range = [0] * ntrk # per-track bend range override, opcode 0xDB
     bpm = 120
     voices = []
     active = {}
@@ -495,13 +495,13 @@ def render(events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, drain_h
         elif kind == 'pan':
             pan[ev[2]] = ev[3]
         elif kind == 'bend':
-            # the driver rescales the bend offset of every live voice of that track
+            # bend offset rescaled on every live voice of the track
             bend[ev[2]] = ev[3]
             for v in voices:
                 if v.tid == ev[2] and not v.dead:
                     v.set_bend(bend_offset_q8(v.bend_range, ev[3]) / 256.0)
         elif kind == 'bend_range':
-            # stored only: the driver leaves live voices on their previous range
+            # stored only, live voices keep their previous range
             bend_range[ev[2]] = ev[3]
         elif kind == 'on':
             _t, _k, tid, midi, vel = ev
@@ -514,14 +514,14 @@ def render(events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, drain_h
             if sample is None or sample.raw is None:
                 _count(stats, 'sample missing')
                 continue
-            semitones = midi - sp.root_key # carries coarse+fine tuning
+            semitones = midi - sp.root_key # coarse and fine tuning
             amp = (vel / 127.0) * (sp.volume / 127.0 if sp.volume >= 0 else 1.0)
             amp *= (pr.volume / 127.0) * (vol[tid] / 127.0) * (expr[tid] / 127.0)
             if amp <= 0.0:
                 _count(stats, _mute_reason(vel, sp, pr, vol[tid], expr[tid]))
             v = Voice(sample, sp, semitones, amp, pan[tid], out_rate)
             v.tid = tid
-            # split carries the bend range (per track override when set)
+            # bend range of the split, unless the track overrides it
             v.bend_range = bend_range[tid] or sp.bend_range
             if bend[tid]:
                 v.set_bend(bend_offset_q8(v.bend_range, bend[tid]) / 256.0)
@@ -536,7 +536,7 @@ def render(events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, drain_h
             if v is not None:
                 v.release()
 
-    chunk = int(out_rate * 0.01) # same step as LiveRenderer both identical
+    chunk = int(out_rate * 0.01) # drain step, same as LiveRenderer
     cap = int(out_rate * 18)
     drained = 0
     voices[:] = [v for v in voices if not v.dead]

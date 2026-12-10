@@ -27,7 +27,7 @@
 
 ## Screenshots
 
-Shown for DS; 3DS ROMs (`.cia`/`.3ds`) and `.bcsar` archives use the same picker/tree/preview/export.
+Shown for DS. 3DS ROMs (`.cia`/`.3ds`) and `.bcsar` archives use the same picker/tree/preview/export.
 
 Open a `.nds` ROM: pick one or more SDATs from the selection dialog (Ctrl/Shift-click for multiple):
 
@@ -65,6 +65,7 @@ dualrip --file game.3ds --list
 | `--archive-index N` | when `--file` holds several SDATs/CSARs, pick one (0 = first). Omit to list them. |
 | `--archive N` | NDS: rip one SSAR archive, or `all` (default when no `--sequence`) |
 | `--sequence N...` | NDS: rip these SSEQ music indices, or `all` (into an `SSEQ/` subfolder) |
+| `--stream N...` | NDS: rip these STRM streams, or `all` (into a `STRM/` subfolder, at each stream's native rate) |
 | `--folder NAME...` | 3DS: rip these CSAR folders (see `--list`), or `all` (default) |
 | `--list` | list archives/folders and exit without ripping |
 | `--rate N` | sample rate (default 44100) |
@@ -82,7 +83,7 @@ GUI: open a `.sdat`/`.nds` or a 3DS `.cia`/`.3ds`/`.bcsar`, browse/filter, doubl
 
 Some games leave bank slots null in the SDAT and fill them at runtime.
 DualRip resolves these automatically (family-affinity + coverage ranking).
-The resolution shows up in the manifest (`4->33`); `--bank-map` overrides.
+The resolution shows up in the manifest (`4->33`), `--bank-map` overrides it.
 
 ## Multi-channel streams (3DS)
 
@@ -91,7 +92,7 @@ A 3DS stream can carry more than two channels, and each stereo pair is an indepe
 - selecting layers exports only those,
 - the export dialog offers `One file per layer`, `One multichannel file` (all layers in one WAV, channel order `c0, c1, c2, ...`) or `Both`.
 
-Layers are never mixed: the file's channels are the data, a mix would be a choice the game makes per screen. Most players keep only the first pair of a multichannel WAV; a DAW shows every channel, and one layer can be extracted with `ffmpeg -i stream.wav -filter_complex "pan=stereo|c0=c2|c1=c3" layer.wav`.
+Layers are never mixed: the file's channels are the data, a mix would be a choice the game makes per screen. Most players keep only the first pair of a multichannel WAV. A DAW shows every channel, and one layer can be extracted with `ffmpeg -i stream.wav -filter_complex "pan=stereo|c0=c2|c1=c3" layer.wav`.
 
 3DS CBNK banks don't have this null-slot mechanism, but the same file can exist in several per-group variants (the ROM ships one variant per course or sound set). DualRip never guesses between them: the sound is reported as ambiguous with the list of candidate groups, and `--group NAME` (CLI) or the `3DS group variant` field in Settings picks one. `--group-all` (CLI) or the matching export checkbox writes one file per candidate group instead.
 
@@ -108,12 +109,20 @@ The 3DS CSEQ renderer is a separate, self-contained implementation.
 ```
 dualrip/formats/sdat/          SWAR/SWAV, SBNK, SDAT, NDS ROM extraction (parsing)
 dualrip/formats/ctr/           CSAR/CSEQ/CBNK/CWAR/CWSD/BCSTM, 3DS ROM extraction (parsing)
-dualrip/engine/sdat/           DS sequencer/channel/render, cprims + lookup tables
+dualrip/formats/dse/           SMDL/SEDL/SWDL/SADL, GFSA containers (parsing)
+dualrip/engine/sdat/           DS sequencer/channel/render, cprims + lookup tables (loose .sdat, or a ROM whose driver is not found)
+dualrip/engine/lle/            the ROM's own ARM7 sound driver run by an ARMv4T interpreter (DS renders), and the ARM CPU both consoles share
+dualrip/engine/lle3ds/         the game's own 3DS sound library run on an ARMv6K + VFP interpreter, with a DSP computed from its protocol (3DS sequence renders)
 dualrip/engine/ctr/            3DS CSEQ sequencer/channel/render, cprims + LUTs
+dualrip/engine/dse/            DSE synthesis
 dualrip/bankmap.py             static patch scan + auto bank resolution
 dualrip/export.py              WAV/manifest, public API: render_one / rip_archive / rip_sequences / rip_ctr_folder
 dualrip/cli.py, gui/           frontends
 ```
+
+A DS sound found in a ROM is rendered by the game's own ARM7 sound driver (`engine/lle`): DualRip runs the driver code and mixes the sound registers it writes, so nothing about the driver's behaviour is guessed. A loose `.sdat`, or a ROM whose driver is not found, falls back to the engine in `engine/sdat`.
+
+A 3DS sequence found in a ROM is rendered the same way by the game's own sound library (`engine/lle3ds`): its ARM11 code (nw::snd, nn::snd) runs under a small kernel, and DualRip computes the DSP's audio frames from what the code writes to it, at the DSP's 32728 Hz. The library's entry points are found in the game's code itself. A loose `.bcsar`, or a game whose sound library is not found, falls back to the engine in `engine/ctr`.
 
 Each console has a parsing half (`formats/<fmt>/`) and an engine half (`engine/<fmt>/`), split the same way: `sdat` for DS, `ctr` for 3DS. Deps go one way parsing never imports its engine the engine consumes parsed structures passed in (banks, wave samples, a bank-lookup callback), so `engine/*` never imports `formats/*`. `export.py` (DS) and the `CtrArchive` facade (3DS) bridge the two halves. Nothing outside `gui/` imports Qt. Golden tests in `tests/test_golden.py` pin both renderers bit-for-bit, one gate per format: `DUALRIP_TEST_SDAT` (DS), `DUALRIP_TEST_CTR` (3DS sequences, streams and layers, `DUALRIP_TEST_BOOT9` when the image is encrypted), `DUALRIP_TEST_STRM` and `DUALRIP_TEST_STRM_PCM8` (DS streams, PCM16 and PCM8)  `DUALRIP_TEST_DSE` (DS without an SDAT). Each half skips itself when its variable is unset, so a bare run stays green.
 
@@ -141,3 +150,4 @@ Linux needs `libportaudio2` and the Qt xcb libs installed on the build machine (
 Pre-built binaries for Windows, Linux and macOS are available on the releases page.
 
 *(CLI builds are the same but without Qt or audio device).*
+

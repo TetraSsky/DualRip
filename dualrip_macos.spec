@@ -13,7 +13,7 @@ a = Analysis(
     ['DualRip.py'],
     pathex=[],
     binaries=[],
-    datas=[('icon.ico', '.')],
+    datas=[('icon.ico', '.'), ('dualrip/engine/lle3ds/limiter.bin', 'dualrip/engine/lle3ds')],
     hiddenimports=['sounddevice'],
     hookspath=[],
     hooksconfig={},

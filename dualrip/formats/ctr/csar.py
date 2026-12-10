@@ -1,4 +1,4 @@
-"""3DS CSAR sound archive: STRG strings, INFO tables, FILE data."""
+"""3DS CSAR sound archive reader."""
 
 import struct
 
@@ -13,7 +13,6 @@ REF_SOUND_GROUPS = 0x2104
 REF_BANKS = 0x2101
 REF_WARS = 0x2103
 REF_GROUPS = 0x2105
-REF_PLAYERS = 0x2102
 REF_FILES = 0x2106
 
 # Item detail
@@ -31,7 +30,7 @@ CGRP_INFO = 0x7800
 CGRP_FILE = 0x7801
 
 def read_ref(data, off):
-    """(id, target_offset) offset is relative to `off` unless negative."""
+    """Reference id and offset relative to off."""
     rid, _, roff = struct.unpack_from('<HHi', data, off)
     return rid, roff
 
@@ -76,7 +75,7 @@ class Csar:
 
     def _parse_strings(self):
         base = self.strg_off + 8
-        _, tbl_off = read_ref(self.data, base) # table ref
+        _, tbl_off = read_ref(self.data, base)
         tbl = base + tbl_off
         count, = struct.unpack_from('<I', self.data, tbl)
         self.names = []
@@ -132,7 +131,7 @@ class Csar:
                     det = off + doff
                     _, btoff = read_ref(d, det) # bank id table
                     s.alloc_track_flags, seq_flags = struct.unpack_from('<II', d, det + 8)
-                    # flag values: bit0 = start offset into the CSEQ, bit1 = channel priority (default 64)
+                    # flag bit 0 is the CSEQ start offset, flag bit 1 the channel priority
                     seq_vals = self._flag_values(d, det + 0x10, seq_flags)
                     s.start_offset = seq_vals.get(0, 0)
                     s.channel_prio = seq_vals.get(1, 64) & 0xFF
@@ -140,11 +139,11 @@ class Csar:
                     cnt, = struct.unpack_from('<I', d, btbl)
                     s.bank_ids = [struct.unpack_from('<I', d, btbl + 4 + k * 4)[0] & 0xFFFFFF for k in range(cnt)]
                 elif did == DETAIL_WAVE:
-                    # CWSD file (items are 0-indexed sequentially)
+                    # CWSD item index, zero-based
                     s.wsd_index, = struct.unpack_from('<I', d, off + doff)
             self.sounds.append(s)
 
-        # Banks: fileId u32, war-table ref, flags, optional values (bit0=name)
+        # bank fileId, war table ref, flags, name in flag bit 0
         self.banks = []
         for off in self._info_table(REF_BANKS):
             file_id, = struct.unpack_from('<I', d, off)
@@ -152,13 +151,13 @@ class Csar:
             vals = self._flag_values(d, off + 0x10, flags)
             self.banks.append((file_id, self.name(vals.get(0))))
 
-        # Wave archives: fileId u32, u32 (flags/type), no name observed
+        # wave archive fileId only
         self.wars = []
         for off in self._info_table(REF_WARS):
             file_id, = struct.unpack_from('<I', d, off)
             self.wars.append(file_id)
 
-        # sound groups: contiguous sound-index ranges
+        # sound groups as contiguous sound index ranges
         self.sound_groups = []
         for off in self._info_table(REF_SOUND_GROUPS):
             first, last = struct.unpack_from('<II', d, off)
@@ -166,7 +165,7 @@ class Csar:
             vals = self._flag_values(d, off + 0x1C, flags)
             self.sound_groups.append((first & 0xFFFFFF, last & 0xFFFFFF, self.name(vals.get(0))))
 
-        # Groups: fileId u32, flags, optional name
+        # group fileId, flags, name in flag bit 0
         self.groups = []
         for off in self._info_table(REF_GROUPS):
             file_id, = struct.unpack_from('<I', d, off)
@@ -176,13 +175,14 @@ class Csar:
 
     def _parse_files(self):
         d = self.data
-        self.files = [] # per fileId: ('internal', off, size) | ('external', path) | ('null',)
+        # per fileId, ('internal', off, size), ('external', path) or ('null',)
+        self.files = []
         for off in self._info_table(REF_FILES):
             rid, roff = read_ref(d, off)
             if rid == FILE_INTERNAL:
                 loc = off + roff
                 rid2, foff, fsize = read_sized_ref(d, loc)
-                # ref 0x1F00 = plain file, 0x0000 = embedded CGRP, offset 0xFFFFFFFF = absent from FILE
+                # offset 0xFFFFFFFF marks a file absent from the FILE section
                 if foff != 0xFFFFFFFF:
                     self.files.append(('internal', self.file_off + 8 + foff, fsize))
                 else:
@@ -194,7 +194,7 @@ class Csar:
                 self.files.append(('null',))
 
     def file_data(self, file_id, group_files=None):
-        """Resolve a fileId to bytes, using the CGRP group map when needed."""
+        """Bytes of a fileId, taken from group_files when not internal."""
         kind = self.files[file_id]
         if kind[0] == 'internal':
             _, off, size = kind
@@ -204,7 +204,7 @@ class Csar:
         return None
 
 def parse_cgrp(data):
-    """CGRP container -> {fileId: bytes}."""
+    """Mapping of fileId to bytes from a CGRP container."""
     secs = nw4c_sections(data, b'CGRP')
     info_off, _ = secs[CGRP_INFO]
     file_off, _ = secs[CGRP_FILE]

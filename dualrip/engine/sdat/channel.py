@@ -1,4 +1,4 @@
-"""DS channel synthesis: ADSR, sample playback, mixing."""
+"""Sound channel synthesis for the DS driver."""
 
 import numpy as np
 from .cprims import (
@@ -24,12 +24,15 @@ from .cprims import (
     cdiv,
     cnv_sine,
     cnv_sust,
+    s16,
     timer_adjust,
 )
 from .tables import GETVOLTBL, WAVEDUTYTBL
 
+from ..period import first_start, log_starts, nearest_start, plays_loop, wave_period
+
 class Reg:
-    """One sound channel's hardware registers."""
+    """Hardware registers of one sound channel."""
     __slots__ = (
         'volumeMul',
         'volumeDiv',
@@ -78,7 +81,7 @@ class Reg:
         self.enable = bool((cr >> 31) & 0x01)
 
 class Channel:
-    """One sound channel."""
+    """Sound channel state."""
     def __init__(self, chn_id, player):
         self.chnId = chn_id
         self.ply = player
@@ -118,8 +121,19 @@ class Channel:
         self.noteLength = -1
         self.vol = 0
         self.kill_after_block = False
-        self.cut_at_wrap = False
         self.loop_pass_sample = None
+        self.note_pos = None # track and read position after the note
+        self.born = 0 # tick at which its note started
+        self.since = None # output sample at which its note started
+        self.starts = [] # output samples where its loop started since the note began
+        self.start_pos = -3.0 # sample position where the next note begins
+        self.linked = False # the track still drives this voice
+        self.len_from = 0 # ticks of the current frame already past at note start
+        self.square = False # PSG square wave, timer rounded to a multiple of 4
+        self.start_released = False # released before its first frame, starts in release
+        self.hw_done = 0 # ticks left before a self-stopped channel is killed
+        self.dropped = False # voice taken by a failed note, channel stays at full volume
+        self.len_pending = False # freed voice takes one last length step
 
     def update_vol(self, trk):
         final = self.ply.masterVol + self.ply.sseqVol
@@ -144,15 +158,12 @@ class Channel:
         self.modDelay = trk.modDelay
 
     def update_porta(self, trk, gate=None):
-        # gate = the note's written length, a tie note is endless but still sweeps over it
+        # gate is the written length, a tie note is endless but sweeps over it
         self.manualSweep = False
         self.sweepPitch = trk.sweepPitch
         self.sweepCnt = 0
-        if not trk.state[TS_PORTA]:
-            self.sweepLen = 0
-            return
-        diff = (trk.portaKey - self.key) << 22
-        self.sweepPitch += diff >> 16
+        if trk.state[TS_PORTA]:
+            self.sweepPitch = s16(self.sweepPitch + (((trk.portaKey - self.key) << 22) >> 16))
         if not trk.portaTime:
             self.sweepLen = self.noteLength if gate is None else gate
             self.manualSweep = True
@@ -160,35 +171,80 @@ class Channel:
             sq_time = trk.portaTime * trk.portaTime
             self.sweepLen = (abs(self.sweepPitch) * sq_time) >> 11
 
+    def period(self):
+        return wave_period(self.reg, self.chnId)
+
+    def in_loop(self):
+        return plays_loop(self.reg, self.chnId, self.loop_pass_sample)
+
+    def heads_to_loop(self):
+        """True when the channel plays its loop, or has one its playhead reaches."""
+        return self.in_loop() or self.period() > 0
+
+    def loop_since(self):
+        """Output sample from which the channel plays its loop."""
+        return self.since if self.reg.format == 3 else self.loop_pass_sample
+
+    def first_start(self, t, upto):
+        return first_start(self, self.reg, self.chnId, t, upto)
+
+    def nearest_start(self, t, tol, upto):
+        return nearest_start(self, self.reg, self.chnId, t, tol, upto)
+
     def release(self):
         self.noteLength = -1
         self.prio = 1
-        self.state = CS_RELEASE
+        if self.state == CS_START:
+            self.start_released = True
+        else:
+            self.state = CS_RELEASE
 
     def kill(self):
         self.state = CS_NONE
+        self.hw_done = 0
+        self.dropped = False
+        self.linked = False
         self.trackId = -1
         self.prio = 0
         self.reg.clear_cr()
         self.vol = 0
         self.noteLength = -1
 
+    def step_length(self, ticks=1):
+        """Advances note length and manual sweep over ticks."""
+        for _ in range(ticks):
+            if self.state != CS_RELEASE and not self.start_released:
+                self.noteLength -= 1
+                if not self.noteLength:
+                    self.release()
+            # the driver leaves the counter of a note with no sweep at 0
+            if self.manualSweep and self.sweepPitch and self.sweepCnt < self.sweepLen:
+                self.sweepCnt += 1
+
     def update_track(self):
         if self.trackId == -1:
             return
         trk = self.ply.tracks[self.trackId]
         tf = trk.updateFlags
+        ticks = max(0, tf[TF_LEN] - self.len_from)
+        self.len_from = 0
+        if not self.linked:
+            # freed voice takes the length steps up to the tick that freed it
+            if self.len_pending:
+                self.step_length(self.len_pending)
+                self.len_pending = 0
+            return
         if not any(tf):
             return
-        if tf[TF_LEN]:
-            st = self.state
-            if st > CS_START:
-                if st < CS_RELEASE:
-                    self.noteLength -= 1
-                    if not self.noteLength:
-                        self.release()
-                if self.manualSweep and self.sweepCnt < self.sweepLen:
-                    self.sweepCnt += 1
+        was_release = self.state == CS_RELEASE
+        if ticks:
+            self.step_length(ticks)
+        if was_release:
+            return
+        self.apply_track(trk, tf)
+
+    def apply_track(self, trk, tf):
+        """Applies the flagged volume, pan, pitch and modulation of the track."""
         if tf[TF_VOL]:
             self.update_vol(trk)
             self.flags[F_UPDVOL] = True
@@ -202,19 +258,29 @@ class Channel:
             old = self.modType
             new = trk.modType
             self.update_mod(trk)
-            if old != new:
-                for t in (old, new):
-                    self.flags[F_UPDTMR if t == 0 else (F_UPDPAN if t == 2 else F_UPDVOL)] = True
+            # old and new modulation type both flag their register
+            for t in (old, new):
+                self.flags[F_UPDTMR if t == 0 else (F_UPDPAN if t == 2 else F_UPDVOL)] = True
 
     def update(self):
-        if self.state > CS_START and not self.reg.enable:
+        if self.dropped:
+            self.kill()
+            self.vol = 127 << 4
+            return
+        if self.state == CS_START:
+            self.hw_done = 0 # a restarting voice ignores the end of its previous note
+        if self.hw_done:
+            # the driver sees a stopped channel one update later, after the sequencer ran
+            self.hw_done -= 1
+            if not self.hw_done:
+                self.kill()
+                return
+        if self.state > CS_START and not self.reg.enable and not self.hw_done:
             self.kill()
             return
         bNotInSustain = self.state != CS_SUSTAIN
         bInStart = self.state == CS_START
-        bPitchSweep = (
-            bool(self.sweepPitch) and bool(self.sweepLen) and self.sweepCnt <= self.sweepLen
-        )
+        bPitchSweep = bool(self.sweepPitch) and bool(self.sweepLen) and self.sweepCnt <= self.sweepLen
         bModulation = bool(self.modDepth)
         bVolNeedUpdate = self.flags[F_UPDVOL] or bNotInSustain
         bPanNeedUpdate = self.flags[F_UPDPAN] or bInStart
@@ -226,20 +292,19 @@ class Channel:
             return
         if st == CS_START:
             self.reg.clear_cr()
+            self.reg.samplePosition = self.start_pos
+            self.reg.psgX, self.reg.psgLast, self.reg.psgLastCount = 0x7FFF, 0, 0
             self.reg.source = self.tempSOURCE
             self.reg.loopStart = self.tempREPEAT
             self.reg.length = self.tempLENGTH
             self.reg.totalLength = self.reg.loopStart + self.reg.length
+            self.since, self.starts = self.ply.now_sample, []
             self.ampl = AMPL_THRESHOLD
-            self.state = st = CS_ATTACK
+            self.state = st = CS_RELEASE if self.start_released else CS_ATTACK
+            self.start_released = False
         if st == CS_ATTACK:
-            newAmpl = self.ampl
-            oldAmpl = self.ampl >> 7
-            while True:
-                newAmpl = cdiv(newAmpl * self.attackLvl, 256)
-                if (newAmpl >> 7) != oldAmpl:
-                    break
-            self.ampl = newAmpl
+            # one step per frame
+            self.ampl = cdiv(self.ampl * self.attackLvl, 256)
             if not self.ampl:
                 self.state = CS_DECAY
         elif st == CS_DECAY:
@@ -250,11 +315,9 @@ class Channel:
                 self.state = CS_SUSTAIN
         elif st == CS_RELEASE:
             self.ampl -= self.releaseRate
-            if self.ampl <= AMPL_THRESHOLD:
-                self.kill()
-                return
 
-        if bModulation and self.modDelayCnt < self.modDelay:
+        in_delay = self.modDelayCnt < self.modDelay
+        if in_delay:
             self.modDelayCnt += 1
             bModulation = False
 
@@ -270,10 +333,20 @@ class Channel:
                 modParam = (modParam * 60) >> 14
             else:
                 modParam >>= 8
+        if not in_delay:
             counter = self.modCounter + (self.modSpeed << 6)
             while counter >= 0x8000:
                 counter -= 0x8000
             self.modCounter = counter
+
+        if self.state == CS_RELEASE:
+            # a releasing voice stops when its total volume is out of range, not only its envelope
+            total = (self.ampl >> 7) + self.extAmpl + self.velocity
+            if bModulation and self.modType == 1:
+                total += modParam
+            if total <= -AMPL_K:
+                self.kill()
+                return
 
         if bTmrNeedUpdate:
             totalAdj = self.extTune
@@ -288,10 +361,10 @@ class Channel:
             tmr = self.tempTIMER
             if totalAdj:
                 tmr = timer_adjust(tmr, totalAdj)
+            if self.square:
+                tmr &= 0xFFFC
             self.reg.timer = (-tmr) & 0xFFFF
-            self.reg.sampleIncrease = (ARM7_CLOCK / (self.ply.sampleRate * 2.0)) / (
-                0x10000 - self.reg.timer
-            )
+            self.reg.sampleIncrease = (ARM7_CLOCK / (self.ply.sampleRate * 2.0)) / (0x10000 - self.reg.timer)
             self.flags[F_UPDTMR] = False
 
         if bVolNeedUpdate or bPanNeedUpdate:
@@ -323,16 +396,19 @@ class Channel:
                 self.flags[F_UPDPAN] = False
             self.tempCR = cr
             self.reg.set_cr(cr)
+            if self.hw_done:
+                self.reg.enable = False # volume and pan writes leave a stopped channel stopped
 
     def generate_block(self, n, produce=True):
-        """Advance n samples; with produce, returns (left, right) int64, else None."""
-        # state path is identical either way, so produce-off fast-forward stays bit-exact
+        """Advances n samples, returns (left, right) int64 arrays when produce is set, else None."""
+        # produce=False only skips sample output, state updates are unchanged
         reg = self.reg
         inc = reg.sampleIncrease
         pos0 = reg.samplePosition
         if inc <= 0:
             return None
         positions = pos0 + inc * np.arange(n, dtype=np.float64)
+        log_starts(self, reg, self.chnId, pos0, n, self.ply.now_sample)
 
         if reg.format != 3:
             totalLen = reg.totalLength
@@ -369,28 +445,14 @@ class Channel:
                     k0 = 0 if pos0 >= loopStart else int(np.ceil((loopStart - pos0) / inc))
                     if k0 < n:
                         self.loop_pass_sample = self.ply.now_sample + k0
-            if self.cut_at_wrap and reg.repeatMode == 1:
-                past = positions >= totalLen
-                if past.any():
-                    # stop an endless looped note after one pass, record the loop points
-                    if produce:
-                        samples[past] = 0
-                    self.kill_after_block = True
-                    self.ply.loop_detected = True
-                    k = int(np.argmax(past))
-                    start = (
-                        self.loop_pass_sample
-                        if self.loop_pass_sample is not None
-                        else self.ply.now_sample + k
-                    )
-                    self.ply.mark_loop(start, self.ply.now_sample + k)
             new_pos = pos0 + inc * n
             if reg.repeatMode == 1 and loopLen > 0:
                 while new_pos >= totalLen:
                     new_pos -= loopLen
             reg.samplePosition = new_pos
-            if reg.repeatMode != 1 and new_pos >= totalLen:
-                self.kill_after_block = True
+            if reg.repeatMode != 1 and new_pos >= totalLen and not self.hw_done:
+                self.hw_done = 2 # one-shot wave ended, the channel stops by itself
+                reg.enable = False
         elif self.chnId < 8:
             if produce:
                 samples = np.zeros(n, dtype=np.int64)
@@ -433,7 +495,6 @@ class Channel:
         if not produce:
             return None
 
-        # hardware volume and pan
         datashift = reg.volumeDiv
         if datashift == 3:
             datashift = 4

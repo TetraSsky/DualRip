@@ -1,4 +1,4 @@
-"""GFSA container reader — unpacks embedded DSE (SWDL/SMDL/SEDL) chunks."""
+"""GFSA container reading and extraction of embedded DSE chunks."""
 
 import struct
 import ndspy.lz10
@@ -116,7 +116,7 @@ def _std_header(type_byte, usize):
     return bytes([type_byte, 0, 0, 0]) + usize.to_bytes(4, 'little')
 
 def decompress(raw):
-    """Decompress a GFSA control-word-prefixed block or file."""
+    """Decompressed bytes of a GFSA control-word-prefixed block or file."""
     cw = int.from_bytes(raw[:4], 'little')
     algo = cw & 7
     usize = cw >> 3
@@ -140,8 +140,7 @@ class Gfsa:
         if data[:4] != b'GFSA':
             raise ValueError('not a GFSA archive (magic %r)' % data[:4])
         self.data = data
-        (self.blk1, self.blk2, self.blk3, self.blk4, self.data_ptr,
-         self.folder_count, self.file_count) = struct.unpack_from('<7I', data, 0x04)
+        (self.blk1, self.blk2, self.blk3, self.blk4, self.data_ptr, self.folder_count, self.file_count) = struct.unpack_from('<7I', data, 0x04)
         self.fat = decompress(data[self.blk2:self.blk3])
 
     def files(self):
@@ -149,7 +148,7 @@ class Gfsa:
         for i in range(self.file_count):
             e = i * 8
             off_lo, size_lo, packed = struct.unpack_from('<HHH', self.fat, e + 2)
-            offset = (off_lo | ((packed & 0x0FFF) << 16)) * 4 + self.data_ptr
+            offset = (off_lo | ((packed & 0x0FFF) << 16)) * 4 + self.data_ptr # offsets are in 4-byte units
             size = size_lo | (((packed >> 12) & 0x7) << 16)
             yield i, offset, size
 

@@ -1,9 +1,9 @@
-"""DS driver math: integer ops, envelope conversions, timer."""
+"""Integer helpers, envelope conversions and timer reload of the DS driver."""
 
 from .tables import GETPITCHTBL, ATTACK_LUT, SCALE_LUT, SUST_LUT, SINE_LUT
 
 ARM7_CLOCK = 33513982
-SECONDS_PER_CLOCK = 64.0 * 2728.0 / ARM7_CLOCK # ~1/192.03 s, the mixer's tick
+SECONDS_PER_CLOCK = 64.0 * 2728.0 / ARM7_CLOCK # seconds per mixer tick
 AMPL_K = 723
 AMPL_THRESHOLD = -AMPL_K * 128
 
@@ -23,7 +23,7 @@ TF_VOL, TF_PAN, TF_TIMER, TF_MOD, TF_LEN = 0, 1, 2, 3, 4
 TS_ALLOC, TS_NOTEWAIT, TS_PORTA, TS_TIE, TS_END = 0, 1, 2, 3, 4
 
 def cdiv(a, b):
-    """Division truncating toward zero, where Python would floor."""
+    """Integer division truncating toward zero."""
     q = abs(a) // abs(b)
     return q if (a >= 0) == (b >= 0) else -q
 
@@ -32,10 +32,6 @@ def s8(x):
 
 def s16(x):
     return ((x + 0x8000) & 0xFFFF) - 0x8000
-
-def muldiv7(val, mul):
-    """Volume scale in 7-bit fixed point, 127 = unity."""
-    return val if mul == 127 else (val * mul) >> 7
 
 def cnv_attack(attk):
     """Attack byte to envelope step."""
@@ -79,7 +75,7 @@ def cnv_sine(arg):
     return -SINE_LUT[128 - arg]
 
 def timer_adjust(basetmr, pitch):
-    """Timer reload for a base timer bent by pitch, clamped to 0x10..0xFFFF."""
+    """Timer reload from a base timer and pitch, clamped to 0x10..0xFFFF."""
     shift = 0
     pitch = -pitch
     while pitch < 0:

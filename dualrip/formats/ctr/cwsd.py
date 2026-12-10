@@ -67,7 +67,7 @@ class Cwsd:
             it.pan = pan_w & 0xFF
             if 1 in vals:
                 it.pitch = struct.unpack('<f', struct.pack('<I', vals[1]))[0]
-        # track info table -> note event tables
+        # track table, each entry points to a note event table
         if trk_off != -1:
             ttbl = off + trk_off
             tcount, = struct.unpack_from('<I', d, ttbl)
@@ -76,7 +76,7 @@ class Cwsd:
                 if roff == -1:
                     continue
                 tinfo = ttbl + roff
-                # track info: one ref to the note event table
+                # single reference to the note event table
                 rid, _, evoff = struct.unpack_from('<HHi', d, tinfo)
                 if evoff == -1:
                     continue
@@ -89,7 +89,6 @@ class Cwsd:
                     e = etbl + eoff
                     pos_f, len_f, idx = struct.unpack_from('<ffI', d, e)
                     it.events.append((pos_f, len_f, idx))
-        # note info table
         if note_off != -1:
             ntbl = off + note_off
             ncount, = struct.unpack_from('<I', d, ntbl)

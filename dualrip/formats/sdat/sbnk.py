@@ -4,7 +4,7 @@ import struct
 from .common import NNS_RECORD_COUNT_OFF, NNS_RECORD_TABLE_OFF
 
 class NoteDef:
-    """One note-to-sample mapping with ADSR and pan."""
+    """One note range mapped to a wave, with ADSR and pan."""
 
     __slots__ = (
         'lowNote',
@@ -40,7 +40,7 @@ class BankEntry:
     __slots__ = ('record', 'instruments')
 
 def parse_sbnk(data):
-    """Parse an SBNK blob into a list of BankEntry."""
+    """List of BankEntry parsed from an SBNK blob."""
     count = struct.unpack_from('<I', data, NNS_RECORD_COUNT_OFF)[0]
     entries = []
     pos = NNS_RECORD_TABLE_OFF

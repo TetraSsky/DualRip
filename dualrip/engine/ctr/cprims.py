@@ -1,4 +1,4 @@
-"""3DS CSEQ driver math: integer ops, envelope conversions, LUTs."""
+"""3DS CSEQ driver arithmetic and lookup tables."""
 
 AMPL_K = 723
 AMPL_THRESHOLD = -AMPL_K * 128
@@ -45,7 +45,7 @@ def cnv_sine(arg):
     return -SINE_LUT[128 - arg]
 
 def cdiv(a, b):
-    """Division truncating toward zero, where Python would floor."""
+    """Integer division truncating toward zero."""
     q = abs(a) // abs(b)
     return q if (a >= 0) == (b >= 0) else -q
 
@@ -86,7 +86,7 @@ def readvl(blob, pc):
             return value, pc
 
 class Rng:
-    """Driver RNG (LCG)."""
+    """Driver linear congruential RNG."""
     def __init__(self):
         self.state = 0x12345678
 

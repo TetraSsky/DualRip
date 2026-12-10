@@ -1,6 +1,4 @@
-"""
-DualRip CLI launcher (PyInstaller entry point).
-"""
+"""CLI entry point."""
 
 import sys
 

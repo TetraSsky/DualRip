@@ -1,4 +1,4 @@
-"""SMDL sequence parsing (DSE): song/track chunks and the MIDI-like event bytecode."""
+"""Parsing of SMDL sequences and their event bytecode."""
 
 import struct
 
@@ -19,7 +19,7 @@ for _op in (0xDC, 0xE4, 0xEC, 0xF0):
     PARAM_LEN[_op] = 5
 
 def parse_smdl(data):
-    """(ticks_per_quarter_note, [per-track event bytes]) from a SMDL file."""
+    """Ticks per quarter note and per-track event bytes of a SMDL file."""
     if data[:4] != b'smdl':
         raise ValueError('not a SMDL')
     if data[0x40:0x44] != b'song':
@@ -39,7 +39,7 @@ def parse_smdl(data):
     return tpqn, tracks
 
 def flatten_track(track_id, ev):
-    """Walk one track's bytecode into timeline events (tick, kind, ...)."""
+    """Timeline events (tick, kind, ...) decoded from one track's bytecode."""
     out = []
     p = 0
     cur = 0
@@ -66,7 +66,7 @@ def flatten_track(track_id, ev):
                 dur = last_len
             midi = 12 * octave + note
             out.append((cur, 'on', track_id, midi, b))
-            # 0xFFFFFF is the "held note" sentinel (Common in SEDL SFX)
+            # 0xFFFFFF duration is a held note, without note-off
             if dur != 0xFFFFFF:
                 out.append((cur + dur, 'off', track_id, midi))
         elif 0x80 <= b <= 0x8F:
@@ -107,7 +107,7 @@ def flatten_track(track_id, ev):
             out.append((cur, 'prog', track_id, ev[p]))
             p += 1
         elif b == 0xD7:
-            # the driver handler reads this pair big-endian (first byte is the high one)
+            # p bend value is big-endian
             v = (ev[p] << 8) | ev[p + 1]
             out.append((cur, 'bend', track_id, v - 65536 if v >= 32768 else v))
             p += 2

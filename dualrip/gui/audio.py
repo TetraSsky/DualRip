@@ -1,11 +1,11 @@
-"""Audio preview backend, no Qt imports."""
+"""Audio playback backend for previews."""
 
 import threading
 import numpy as np
 
 try:
     import sounddevice as _sd
-except Exception: # missing package or no audio backend on this machine
+except Exception: # no sounddevice package or no audio backend
     _sd = None
 
 STOPPED = 'stopped'
@@ -20,35 +20,35 @@ class _Player:
         self._lock = threading.Lock()
         self._stream = None
         self._stream_rate = None
-        self._stream_device = None # output device index
-        self._stream_lock = threading.Lock() # guards _stream/_stream_rate/_stream_device
-        self._last_qt_id = None # last QAudioDevice.id() acted on
-        self._data = None # int16 stereo ndarray (capacity, not length)
+        self._stream_device = None
+        self._stream_lock = threading.Lock() # guards _stream, _stream_rate and _stream_device
+        self._last_qt_id = None # last QAudioDevice id handled
+        self._data = None # int16 stereo array, capacity rather than length
         self._rate = 0
-        self._pos = 0 # playhead, in frames
-        self._filled = 0 # valid frames in _data (== capacity when whole)
-        self._cap = 0 # allocated frames in _data
-        self._final = True # False while a stream is still being fed
-        self._epoch = 0 # bumped on every (re)load, stale-writer guard
+        self._pos = 0 # playhead in frames
+        self._filled = 0 # valid frames in _data, equal to the capacity when complete
+        self._cap = 0
+        self._final = True # f while the stream is still being fed
+        self._epoch = 0 # incremented on every load, invalidates stale producers
         self._state = STOPPED
         self._loop = False
         self._loop_start = 0 # loop region in frames, end exclusive
-        self._loop_end = 0 # equals (0, filled) when the sound has no marks
-        self._underruns = 0 # PortAudio output_underflow reports
+        self._loop_end = 0 # equals (0, filled) when the sound has no loop marks
+        self._underruns = 0
         self._live = False
-        self._ring = None # int16 (R, 2) circular audio
-        self._cpos = None # int64 (R,) content sample index per ring frame
+        self._ring = None # circular int16 buffer, shape (R, 2)
+        self._cpos = None # content sample index per ring frame, shape (R,)
         self._R = 0 # ring capacity in frames
-        self._w = 0 # stream write index (monotonic)
-        self._rd = 0 # stream read index (monotonic), valid = [_rd, _w)
-        self._cur_content = 0 # content position of the playhead (for the UI)
+        self._w = 0 # write index, monotonic
+        self._rd = 0 # read index, monotonic, valid range is [_rd, _w)
+        self._cur_content = 0 # content position of the playhead, read by the UI
         self._content_total = 0 # exact total once known, else 0
-        self._armed_live = False # auto-start once first block arrives
-        self._ended = False # producer reached the natural end (no loop)
-        self._seek_epoch = 0 # bumped on every seek request
-        self._seek_target = None # pending seek (content frame) for the producer
-        self._cond = threading.Condition(self._lock) # wakes producer on space/seek
-        self._volume = 1.0 # output gain, 0.0–1.0
+        self._armed_live = False # start playing once the first block is buffered
+        self._ended = False # producer reached the natural end
+        self._seek_epoch = 0 # incremented on every seek request
+        self._seek_target = None # pending seek, content frame, for the producer
+        self._cond = threading.Condition(self._lock) # wakes the producer on free space or seek
+        self._volume = 1.0 # output gain, 0.0 to 1.0
 
     def recheck_device(self, qt_id=None):
         """Rebind the stream when the default output device changes."""
@@ -114,7 +114,7 @@ class _Player:
         except Exception:
             outdata[:] = 0
 
-    # live (ring) mode, called under _lock from _callback
+    # called with _lock held, from _callback
     def _callback_live(self, outdata, frames):
         if self._state != PLAYING or self._ring is None:
             outdata[:] = 0
@@ -146,7 +146,7 @@ class _Player:
         self._cond.notify()
 
     def live_begin(self, rate, loop_marks=None):
-        """Arm live (ring) playback, returns an epoch token or None."""
+        """Prepare live ring playback, return the epoch token or None."""
         if _sd is None:
             return None
         with self._lock:
@@ -183,7 +183,7 @@ class _Player:
             return self._epoch
 
     def live_push(self, token, content_start, block):
-        """Append into the free ring space, returns frames written."""
+        """Append a block into the free ring space, return the number of frames written."""
         block = np.ascontiguousarray(block, dtype=np.int16)
         m = len(block)
         if m == 0:
@@ -216,7 +216,7 @@ class _Player:
             return take
 
     def live_wait_space(self, token, timeout):
-        """Block until the ring has space, a seek lands, or the token goes stale."""
+        """Wait for ring space or a seek, return False if the token is stale."""
         with self._lock:
             if token != self._epoch:
                 return False
@@ -228,7 +228,7 @@ class _Player:
             return token == self._epoch
 
     def request_seek(self, frame):
-        """Jump the playhead and re-seed the producer, dropping buffered audio."""
+        """Move the playhead to a frame and drop the buffered audio."""
         with self._lock:
             if not self._live:
                 return
@@ -243,7 +243,7 @@ class _Player:
             self._cond.notify()
 
     def consume_seek(self, token):
-        """Fetch and clear a pending seek target."""
+        """Return and clear the pending seek target, or None."""
         with self._lock:
             if token != self._epoch:
                 return None
@@ -256,7 +256,7 @@ class _Player:
             return token == self._epoch and self._seek_target is not None
 
     def live_end(self, token):
-        """Signal the natural end so the callback drains and stops."""
+        """Mark the stream as ended at its natural end."""
         with self._lock:
             if token != self._epoch:
                 return
@@ -293,7 +293,7 @@ class _Player:
             return self._live
 
     def _ensure_stream(self, rate):
-        """Reopen the stream on a rate or device change."""
+        """Open the output stream for the rate and device, return whether it succeeded."""
         try:
             device = _sd.query_devices(kind='output')['index']
         except Exception:
@@ -309,9 +309,7 @@ class _Player:
                 except Exception:
                     pass
             try:
-                stream = _sd.OutputStream(
-                    device=device, samplerate=rate, channels=2, dtype='int16',
-                    blocksize=BLOCKSIZE, callback=self._callback)
+                stream = _sd.OutputStream(device=device, samplerate=rate, channels=2, dtype='int16', blocksize=BLOCKSIZE, callback=self._callback)
                 stream.start()
             except Exception:
                 return False
@@ -322,7 +320,7 @@ class _Player:
 
     def warmup(self, rate):
         """Open the persistent stream ahead of the first playback."""
-        # spends the cold-start dropout on silence, not on the first sound
+        # the cold-start dropout falls on silence
         if _sd is None:
             return
         self._ensure_stream(int(rate))
@@ -335,7 +333,7 @@ class _Player:
         if audio.ndim != 2 or audio.shape[1] != 2 or len(audio) == 0:
             return False
         with self._lock:
-            self._data = None # silence while (re)arming
+            self._data = None # silence while the buffer is replaced
             self._state = STOPPED
             self._pos = 0
         if not self._ensure_stream(rate):
@@ -346,7 +344,7 @@ class _Player:
         if not 0 <= ls < le <= n:
             ls, le = 0, n
         with self._lock:
-            self._live = False # a complete buffer leaves live (ring) mode
+            self._live = False # a complete buffer leaves live mode
             self._data = audio
             self._rate = rate
             self._filled = n
@@ -421,7 +419,7 @@ class _Player:
             self._cur_content = 0
             self._ended = False
             self._seek_target = None
-            self._cond.notify() # wake any producer so it sees the stale token
+            self._cond.notify() # wake the producer so it sees the new epoch
 
     def state(self):
         with self._lock:
@@ -434,7 +432,7 @@ class _Player:
             return self._pos
 
     def duration(self):
-        """Total length in frames, exact once final else the best estimate."""
+        """Total length in frames, exact once final."""
         with self._lock:
             if self._live:
                 return self._content_total
@@ -484,19 +482,19 @@ def available():
     return _sd is not None
 
 def recheck_device(qt_id=None):
-    """Call when the OS default output device changes."""
+    """Rebind the stream when the default output device changes."""
     _player.recheck_device(qt_id)
 
 def warmup(rate):
-    """Pre-open the output stream so the first sound doesn't glitch on cold start."""
+    """Open the output stream ahead of the first playback."""
     _player.warmup(rate)
 
 def load(audio, rate, loop_start=None, loop_end=None):
-    """Load a complete int16 stereo ndarray into the player. Returns success."""
+    """Load a complete int16 stereo array, return whether it succeeded."""
     return _player.load(audio, rate, loop_start, loop_end)
 
 def live_begin(rate, loop_marks=None):
-    """Arm live ring playback, returns an epoch token or None."""
+    """Prepare live ring playback, return the epoch token or None."""
     return _player.live_begin(rate, loop_marks)
 
 def live_push(token, content_start, block):
@@ -572,5 +570,5 @@ def unload():
     _player.unload()
 
 def shutdown():
-    """Close the output stream (call on application exit)."""
+    """Release the buffer and close the output stream."""
     _player.shutdown()
