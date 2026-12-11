@@ -107,6 +107,7 @@ class LleRenderer:
         self.first = True
         self.recording = False
         self.ticked = False
+        self.audible = False # a non-zero sample was rendered
         self.finished = False
         self.frames = 0
         self.total = 0
@@ -609,10 +610,12 @@ class LleRenderer:
             self._observe()
             if self.finished: # the loop closed on what was already played
                 return None
+        # mixed until a sound is heard, so the length pass knows a silent render
+        mix = self.recording and (produce or not self.audible)
         for v in self.voices:
             if not v.active:
                 continue
-            res = v.block(n, produce and self.recording, self)
+            res = v.block(n, mix, self)
             if not v.active:
                 regs[v.ch * 0x10 + 3] &= 0x7F # the channel stopped by itself
             if res is not None:
@@ -627,11 +630,13 @@ class LleRenderer:
         if not self.recording:
             return None
         self.emitted += n
-        if not produce:
+        if not mix:
             return None
         if bl is None:
             bl = br = np.zeros(n, dtype=np.int64)
-        return np.stack([np.clip(bl, -32768, 32767), np.clip(br, -32768, 32767)], axis=1).astype(np.int16)
+        block = np.stack([np.clip(bl, -32768, 32767), np.clip(br, -32768, 32767)], axis=1).astype(np.int16)
+        self.audible = self.audible or bool(block.any())
+        return block if produce else None
 
     def fast_forward_to(self, target_sample):
         """Renders silently until emitted reaches target_sample or the render ends."""
@@ -672,13 +677,13 @@ class LleRenderer:
         r._pages = snap['pages']
         d.cpu.r[:], d.cpu.F[:], d.cpu.S[:] = snap['cpu']
         d.regs[:] = snap['regs']
-        mem.watch_lo, mem.watch_hi = r.tracks_at, r.tracks_at + 32 * TRACK_SIZE
+        mem.watch_lo, mem.watch_hi = r.voices_at, r.tracks_at + 32 * TRACK_SIZE
         mem.watch = r._track_store
         return r
 
 _VOICE_FIELDS = ('active', 'loop_pass_sample', 'since', 'starts')
 _FIELDS = ('rate', 'sps', 'hold_seconds', 'blob', 'seq_at', 'player', 'tracks_at', 'voices_at',
-           'seconds_into', 'next_clock', 'first', 'recording', 'ticked', 'finished', 'frames', 'total', 'emitted',
+           'seconds_into', 'next_clock', 'first', 'recording', 'ticked', 'audible', 'finished', 'frames', 'total', 'emitted',
            'ended_at', 'loop_detected', 'loop_start_sample', 'loop_end_sample', 'closed',
            '_reading', '_vars_seen', '_var_writer', '_exact', 'note_at', 'voice_note',
            'rep', 'frame_at', 'frame_samples', '_last_tick', 'passes', '_rnd_vars',

@@ -336,16 +336,20 @@ class CseqPlayer:
             inc = v.inc
             ls = v.loop_start
             if not produce:
-                end = pos + inc * n
-                if end < ln:
-                    v.pos = end
-                    continue
-                span = ln - ls
-                if v.loop and not cut_at_wrap and span > 0:
-                    v.pos = ls + ((end - ln) % span)
-                    continue
-                v.dead_wrap = True
-                v.kill()
+                # same position steps as the mixing loop below, so the state stays exact
+                for _i in range(n):
+                    if pos >= ln:
+                        if v.loop and not cut_at_wrap:
+                            pos = ls + (pos - ln)
+                            if pos >= ln:
+                                pos = ls
+                        else:
+                            v.dead_wrap = True
+                            break
+                    pos += inc
+                v.pos = pos
+                if v.dead_wrap:
+                    v.kill()
                 continue
             vl = v.vol_l
             vr = v.vol_r

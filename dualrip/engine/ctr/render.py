@@ -31,6 +31,7 @@ class LiveRenderer:
         self.recording = False
         self.tick0_ran = False
         self.idle_clocks = 0
+        self.audible = False # a non-zero sample was rendered
         self.finished = False
 
     @staticmethod
@@ -59,6 +60,7 @@ class LiveRenderer:
             'recording': self.recording,
             'tick0_ran': self.tick0_ran,
             'idle_clocks': self.idle_clocks,
+            'audible': self.audible,
             'finished': self.finished,
         }
 
@@ -79,8 +81,13 @@ class LiveRenderer:
         r.recording = snap['recording']
         r.tick0_ran = snap['tick0_ran']
         r.idle_clocks = snap['idle_clocks']
+        r.audible = snap['audible']
         r.finished = snap['finished']
         return r
+
+    @property
+    def loop_detected(self):
+        return self.ply.loop_detected
 
     @property
     def loop_marks(self):
@@ -113,12 +120,15 @@ class LiveRenderer:
         self.frac += self.samples_per_clock
         n = int(self.frac)
         self.frac -= n
-        ply.now_sample = self.emitted
         out = None
         if self.recording:
-            if produce:
+            ply.now_sample = self.emitted
+            if produce or not self.audible:
+                # mixed until a sound is heard, so the length pass knows a silent render
                 l, r = ply.generate(n)
-                out = _int16_stereo(l, r)
+                block = _int16_stereo(l, r)
+                self.audible = self.audible or bool(block.any())
+                out = block if produce else None
             else:
                 ply.generate(n, produce=False)
             self.emitted += n
