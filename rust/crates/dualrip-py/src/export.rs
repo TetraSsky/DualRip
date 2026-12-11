@@ -1,0 +1,352 @@
+//! One-shot renders and batch exports, with progress and cancel callbacks.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::path::PathBuf;
+
+use pyo3::exceptions::{PyOSError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+use dualrip_core::ctr::archive::StreamMode;
+use dualrip_core::export::{self, RenderResult as CoreResult, Summary};
+
+use crate::ctr::{CtrArchive, CtrSound};
+use crate::dse::{DseArchive, DseEntry};
+use crate::sdat::{BankResolver, SdatFile, SeqArc, SeqEntry};
+use crate::stereo_array;
+
+/// Outcome of one rendered sound, with its audio when kept.
+#[pyclass(module = "dualrip._core", get_all, set_all)]
+pub struct RenderResult {
+    pub index: usize,
+    pub name: String,
+    /// Status: ok, loop, empty, null or error.
+    pub status: String,
+    pub bank_label: String,
+    pub duration: f64,
+    pub loop_start: Option<f64>,
+    pub loop_end: Option<f64>,
+    /// Audio as an int16 (frames, 2) array, None when not kept.
+    pub audio: Option<Py<PyAny>>,
+    pub error: String,
+    /// Rate of a sound at its native rate, None when it is the one requested.
+    pub rate: Option<u32>,
+    pub reason: String,
+    pub variant: String,
+}
+
+#[pymethods]
+impl RenderResult {
+    #[new]
+    #[pyo3(signature = (
+        index, name, status, bank_label=String::new(), duration=0.0, loop_start=None, loop_end=None, audio=None, error=String::new(), rate=None,
+        reason=String::new()
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        index: usize,
+        name: String,
+        status: String,
+        bank_label: String,
+        duration: f64,
+        loop_start: Option<f64>,
+        loop_end: Option<f64>,
+        audio: Option<Py<PyAny>>,
+        error: String,
+        rate: Option<u32>,
+        reason: String,
+    ) -> RenderResult {
+        RenderResult { index, name, status, bank_label, duration, loop_start, loop_end, audio, error, rate, reason, variant: String::new() }
+    }
+}
+
+/// Returns the Python result of a core render, its audio as an array when kept.
+fn result(py: Python<'_>, res: CoreResult) -> PyResult<RenderResult> {
+    let audio = res.audio.as_deref().map(|samples| stereo_array(py, samples)).transpose()?;
+    Ok(RenderResult {
+        index: res.index,
+        name: res.name,
+        status: res.status.to_string(),
+        bank_label: res.bank_label,
+        duration: res.duration,
+        loop_start: res.loop_start,
+        loop_end: res.loop_end,
+        audio,
+        error: res.error,
+        rate: res.rate,
+        reason: res.reason,
+        variant: res.variant,
+    })
+}
+
+/// Python callbacks of one batch, the first error they raise kept for the caller.
+struct Callbacks {
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+    failure: Option<PyErr>,
+}
+
+impl Callbacks {
+    /// Returns the callbacks of one batch with no failure recorded.
+    fn new(progress: Option<Py<PyAny>>, should_cancel: Option<Py<PyAny>>) -> Callbacks {
+        Callbacks { progress, should_cancel, failure: None }
+    }
+
+    /// Reports one result to the progress callback, without its audio.
+    fn report(&mut self, done: usize, total: usize, res: &CoreResult) {
+        let Some(progress) = &self.progress else { return };
+        if self.failure.is_some() {
+            return;
+        }
+        let outcome = Python::attach(|py| -> PyResult<()> {
+            let bare = CoreResult { audio: None, ..res.clone() };
+            progress.call1(py, (done, total, result(py, bare)?))?;
+            Ok(())
+        });
+        if let Err(error) = outcome {
+            self.failure = Some(error);
+        }
+    }
+
+    /// Asks the cancel callback, stopping as well once a callback failed.
+    fn cancelled(&mut self) -> bool {
+        if self.failure.is_some() {
+            return true;
+        }
+        let Some(should_cancel) = &self.should_cancel else { return false };
+        match Python::attach(|py| should_cancel.call0(py).and_then(|value| value.is_truthy(py))) {
+            Ok(value) => value,
+            Err(error) => {
+                self.failure = Some(error);
+                true
+            }
+        }
+    }
+
+    /// Returns the summary as a dict, or the error a callback raised.
+    fn finish(self, py: Python<'_>, summary: io::Result<Summary>) -> PyResult<Py<PyDict>> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        let summary = summary.map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidInput => PyValueError::new_err(error.to_string()),
+            _ => PyOSError::new_err(error.to_string()),
+        })?;
+        let dict = PyDict::new(py);
+        dict.set_item("arc_id", summary.arc_id)?;
+        dict.set_item("arc_name", summary.arc_name)?;
+        dict.set_item("out_dir", summary.out_dir)?;
+        dict.set_item("note", summary.note)?;
+        dict.set_item("cancelled", summary.cancelled)?;
+        dict.set_item("total", summary.total)?;
+        dict.set_item("ok", summary.counts.ok)?;
+        dict.set_item("loop", summary.counts.looping)?;
+        dict.set_item("empty", summary.counts.empty)?;
+        dict.set_item("null", summary.counts.null)?;
+        dict.set_item("error", summary.counts.error)?;
+        Ok(dict.unbind())
+    }
+}
+
+/// Returns the summary dict of a batch export run without the GIL.
+fn run_batch(
+    py: Python<'_>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+    batch: impl FnOnce(&mut dyn FnMut(usize, usize, &CoreResult), &mut dyn FnMut() -> bool) -> io::Result<Summary> + Send,
+) -> PyResult<Py<PyDict>> {
+    let mut callbacks = Callbacks::new(progress, should_cancel);
+    let summary = py.detach(|| {
+        let shared = std::cell::RefCell::new(&mut callbacks);
+        let mut report = |done: usize, total: usize, res: &CoreResult| shared.borrow_mut().report(done, total, res);
+        let mut cancel = || shared.borrow_mut().cancelled();
+        batch(&mut report, &mut cancel)
+    });
+    callbacks.finish(py, summary)
+}
+
+/// Returns the overrides of a parsed bank map.
+fn overrides(map: Option<Vec<(usize, Vec<usize>)>>) -> Vec<(usize, Vec<usize>)> {
+    map.unwrap_or_default()
+}
+
+/// Renders one SDAT entry with its audio.
+#[pyfunction]
+#[pyo3(signature = (sdat, seqarc, entry, rate=44100.0, resolver=None, variables=None))]
+fn render_one(
+    py: Python<'_>,
+    sdat: &SdatFile,
+    seqarc: &SeqArc,
+    entry: &SeqEntry,
+    rate: f64,
+    resolver: Option<&BankResolver>,
+    variables: Option<(u8, i16)>,
+) -> PyResult<RenderResult> {
+    let core_entry = entry.core();
+    let vars: Vec<(u8, i16)> = variables.into_iter().collect();
+    let res = match resolver {
+        Some(resolver) => py.detach(|| export::render_one(&sdat.inner, seqarc.blob_bytes(), &core_entry, rate, &resolver.inner, &vars)),
+        None => {
+            let own = BankResolver::new_for(sdat, seqarc);
+            py.detach(|| export::render_one(&sdat.inner, seqarc.blob_bytes(), &core_entry, rate, &own.inner, &vars))
+        }
+    };
+    result(py, res)
+}
+
+/// Decodes one SDAT stream at its native rate.
+#[pyfunction]
+#[pyo3(signature = (sdat, stream_id, name, keep_audio=true))]
+fn render_strm_one(py: Python<'_>, sdat: &SdatFile, stream_id: usize, name: &str, keep_audio: bool) -> PyResult<RenderResult> {
+    let (res, _pcm) = py.detach(|| export::render_strm_one(&sdat.inner, stream_id, name, keep_audio));
+    result(py, res)
+}
+
+/// Renders one 3DS sound, or one stereo layer of a multi-channel stream.
+#[pyfunction]
+#[pyo3(signature = (archive, sound, rate, keep_audio=true, layer=None))]
+fn render_ctr_one(
+    py: Python<'_>,
+    archive: &CtrArchive,
+    sound: &CtrSound,
+    rate: f64,
+    keep_audio: bool,
+    layer: Option<usize>,
+) -> PyResult<RenderResult> {
+    let (res, _pcm) = archive.with_render(py, |inner| export::render_ctr_one(inner, &sound.inner, rate, keep_audio, layer));
+    result(py, res)
+}
+
+/// Renders one DSE sound at its own rate.
+#[pyfunction]
+#[pyo3(signature = (archive, entry, rate, keep_audio=true))]
+fn render_dse_one(py: Python<'_>, archive: &DseArchive, entry: &DseEntry, rate: f64, keep_audio: bool) -> PyResult<RenderResult> {
+    let (res, _pcm) = py.detach(|| export::render_dse_one(&archive.inner, entry.entry(), rate, keep_audio));
+    result(py, res)
+}
+
+/// Exports the given standalone sequences to the SSEQ folder.
+#[pyfunction]
+#[pyo3(signature = (sdat, seq_ids, out_root, rate=44100.0, override_map=None, progress=None, should_cancel=None))]
+#[allow(clippy::too_many_arguments)]
+fn rip_sequences(
+    py: Python<'_>,
+    sdat: &SdatFile,
+    seq_ids: Vec<usize>,
+    out_root: PathBuf,
+    rate: f64,
+    override_map: Option<Vec<(usize, Vec<usize>)>>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let map = overrides(override_map);
+    run_batch(py, progress, should_cancel, |report, cancel| export::rip_sequences(&sdat.inner, &seq_ids, &out_root, rate, &map, report, cancel))
+}
+
+/// Exports one sequence archive to its own folder.
+#[pyfunction]
+#[pyo3(signature = (sdat, arc_id, out_root, rate=44100.0, override_map=None, only=None, progress=None, should_cancel=None))]
+#[allow(clippy::too_many_arguments)]
+fn rip_archive(
+    py: Python<'_>,
+    sdat: &SdatFile,
+    arc_id: usize,
+    out_root: PathBuf,
+    rate: f64,
+    override_map: Option<Vec<(usize, Vec<usize>)>>,
+    only: Option<BTreeSet<usize>>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let map = overrides(override_map);
+    let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    run_batch(py, progress, should_cancel, |report, cancel| {
+        export::rip_archive(&sdat.inner, arc_id, &out_root, rate, &map, only.as_deref(), report, cancel)
+    })
+}
+
+/// Exports SDAT streams to the STRM folder.
+#[pyfunction]
+#[pyo3(signature = (sdat, stream_ids, out_root, progress=None, should_cancel=None))]
+fn rip_streams(
+    py: Python<'_>,
+    sdat: &SdatFile,
+    stream_ids: Vec<usize>,
+    out_root: PathBuf,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    run_batch(py, progress, should_cancel, |report, cancel| export::rip_streams(&sdat.inner, &stream_ids, &out_root, report, cancel))
+}
+
+/// Exports one folder of a 3DS archive.
+#[pyfunction]
+#[pyo3(signature = (
+    archive, folder, out_root, rate=32728.0, only=None, layers=None, stream_mode="multiple", all_groups=false, progress=None, should_cancel=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn rip_ctr_folder(
+    py: Python<'_>,
+    archive: &CtrArchive,
+    folder: &str,
+    out_root: PathBuf,
+    rate: f64,
+    only: Option<BTreeSet<usize>>,
+    layers: Option<HashMap<usize, BTreeSet<usize>>>,
+    stream_mode: &str,
+    all_groups: bool,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let mode = match stream_mode {
+        "multiple" => StreamMode::Multiple,
+        "single" => StreamMode::Single,
+        "both" => StreamMode::Both,
+        other => return Err(PyValueError::new_err(format!("unknown stream mode {other:?}"))),
+    };
+    let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    let mut callbacks = Callbacks::new(progress, should_cancel);
+    let summary = archive.with_render(py, |inner| {
+        let shared = std::cell::RefCell::new(&mut callbacks);
+        let mut report = |done: usize, total: usize, res: &CoreResult| shared.borrow_mut().report(done, total, res);
+        let mut cancel = || shared.borrow_mut().cancelled();
+        export::rip_ctr_folder(inner, folder, &out_root, rate, only.as_deref(), layers.as_ref(), mode, all_groups, &mut report, &mut cancel)
+    });
+    callbacks.finish(py, summary)
+}
+
+/// Exports one folder of a DSE sound set.
+#[pyfunction]
+#[pyo3(signature = (archive, folder, out_root, rate=32728.0, only=None, progress=None, should_cancel=None))]
+#[allow(clippy::too_many_arguments)]
+fn rip_dse_folder(
+    py: Python<'_>,
+    archive: &DseArchive,
+    folder: &str,
+    out_root: PathBuf,
+    rate: f64,
+    only: Option<BTreeSet<usize>>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    run_batch(py, progress, should_cancel, |report, cancel| {
+        export::rip_dse_folder(&archive.inner, folder, &out_root, rate, only.as_deref(), report, cancel)
+    })
+}
+
+/// Registers the export classes and functions on the module.
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<RenderResult>()?;
+    m.add_function(wrap_pyfunction!(render_one, m)?)?;
+    m.add_function(wrap_pyfunction!(render_strm_one, m)?)?;
+    m.add_function(wrap_pyfunction!(render_ctr_one, m)?)?;
+    m.add_function(wrap_pyfunction!(render_dse_one, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_sequences, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_archive, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_streams, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_ctr_folder, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_dse_folder, m)?)?;
+    Ok(())
+}

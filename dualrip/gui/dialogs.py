@@ -20,19 +20,15 @@ from PySide6.QtWidgets import (
     QPushButton,
     QVBoxLayout,
 )
-from ..bankmap import parse_bank_map
-from .workers import BatchWorker
+from .._core import parse_bank_map
+from .workers import BatchWorker, stream_layers as _stream_layers
 
 RATES = ('32728', '44100', '48000') # presets, the combo box stays editable
 RATE_MIN, RATE_MAX = 8000, 192000
 EXPORT_DIALOG_SIZE = (680, 460)
 LOG_MAX_LINES = 20000 # bounds the log on large batches
 
-STREAM_MODES = (
-    ('multiple', 'One file per layer (c0-1, c2-3, ...)'),
-    ('single', 'One multichannel file'),
-    ('both', 'Both'),
-)
+STREAM_MODES = (('multiple', 'One file per layer (c0-1, c2-3, ...)'), ('single', 'One multichannel file'), ('both', 'Both'))
 STREAM_MODE_DEFAULT = 'multiple'
 
 def _clock_text(seconds):
@@ -46,6 +42,7 @@ def _duration_text(seconds):
     return f'{seconds:.1f} s' if seconds < 60 else _clock_text(seconds)
 
 def load_settings():
+    """Returns the saved settings with defaults for missing or invalid values."""
     s = QSettings('DualRip', 'DualRip')
     try:
         rate = int(s.value('rate', 44100))
@@ -62,6 +59,7 @@ def load_settings():
     }
 
 def save_settings(values):
+    """Stores the given values in the application settings."""
     s = QSettings('DualRip', 'DualRip')
     for k, v in values.items():
         s.setValue(k, v)
@@ -76,12 +74,15 @@ def load_recent_files():
         return []
 
 def save_recent_files(entries):
+    """Stores the recent file entries as JSON."""
     s = QSettings('DualRip', 'DualRip')
     s.setValue('recent_files', json.dumps(entries))
 
 class SettingsDialog(QDialog):
     """Dialog for application settings."""
+
     def __init__(self, parent=None):
+        """Builds the form with the current settings and the OK and Cancel buttons."""
         super().__init__(parent)
         self.setWindowTitle('Settings')
         self.setMinimumWidth(480)
@@ -121,7 +122,10 @@ class SettingsDialog(QDialog):
         row9.addWidget(btn9)
         form.addRow('3DS boot ROM (boot9.bin)', row9)
 
-        hint = QLabel('Bank map replaces the automatic resolution of NULL/ dynamic bank slots. Candidates separated by "+" are tried in order, the first bank able to play all the entry\'s instruments wins.')
+        hint = QLabel(
+            'Bank map replaces the automatic resolution of NULL/dynamic bank slots. '
+            'Candidates separated by "+" are tried in order, the first bank able to play all the entry\'s instruments wins.'
+        )
         hint.setWordWrap(True)
         hint.setForegroundRole(QPalette.PlaceholderText)
 
@@ -135,16 +139,19 @@ class SettingsDialog(QDialog):
         lay.addWidget(buttons)
 
     def _browse(self):
+        """Lets the user pick the default output folder."""
         d = QFileDialog.getExistingDirectory(self, 'Default output folder', self.ed_out.text())
         if d:
             self.ed_out.setText(d)
 
     def _browse_boot9(self):
+        """Lets the user pick the boot ROM file."""
         f, _ = QFileDialog.getOpenFileName(self, '3DS boot ROM', self.ed_boot9.text(), 'Boot ROM (*.bin);;All files (*)')
         if f:
             self.ed_boot9.setText(f)
 
     def _accept(self):
+        """Validates the form, saves the settings and closes the dialog when they are valid."""
         try:
             rate = int(self.cb_rate.currentText())
             if not RATE_MIN <= rate <= RATE_MAX:
@@ -161,19 +168,22 @@ class SettingsDialog(QDialog):
         if boot9 and not os.path.isfile(boot9):
             QMessageBox.warning(self, 'Settings', 'Boot ROM file not found.')
             return
-        save_settings({
-            'out_dir': self.ed_out.text().strip(),
-            'rate': rate,
-            'bank_map': self.ed_map.text().strip(),
-            'boot9': boot9,
-            'group': self.ed_group.text().strip(),
-        })
+        save_settings(
+            {
+                'out_dir': self.ed_out.text().strip(),
+                'rate': rate,
+                'bank_map': self.ed_map.text().strip(),
+                'boot9': boot9,
+                'group': self.ed_group.text().strip(),
+            }
+        )
         self.accept()
 
 class ExportDialog(QDialog):
     """Confirmation dialog and live log for a batch export."""
 
     def __init__(self, sdats, jobs, rate, override_map, parent=None):
+        """Builds the export dialog, its option widgets and the plan log for the jobs."""
         super().__init__(parent)
         self.setWindowTitle('Export')
         self.resize(*EXPORT_DIALOG_SIZE)
@@ -255,13 +265,16 @@ class ExportDialog(QDialog):
         return self._sdats[sk][1]
 
     def _all_seq_ids(self, sk):
+        """Returns the ids of every sequence of an SDAT."""
         sdat = self._sdat(sk)
         return [sid for sid, _n, _b in sdat.sequence_list]
 
     def _all_strm_ids(self, sk):
+        """Returns the ids of every stream of an SDAT."""
         return [sid for sid, _n, _v in self._sdat(sk).stream_list]
 
     def _job_size(self, sk, kind, ident, sel, layers=None, mode=None):
+        """Returns the number of files a job writes in the given stream mode."""
         sdat = self._sdat(sk)
         mode = mode or STREAM_MODE_DEFAULT
         if kind == 'seq':
@@ -278,7 +291,7 @@ class ExportDialog(QDialog):
                     total += 1
                     continue
                 only = (layers or {}).get(s.index)
-                n = len(only) if only else sdat.stream_layers(s)
+                n = len(only) if only else _stream_layers(sdat, s)
                 if n <= 1:
                     total += 1
                 elif mode == 'multiple':
@@ -295,6 +308,7 @@ class ExportDialog(QDialog):
         return len(sdat.seqarc(ident).entries)
 
     def _plan(self):
+        """Writes the export plan, listing the selected sounds of each job, to the log."""
         self.log.appendPlainText('Export :')
         self.log.appendPlainText(f'Multi-channel streams: {self._mode_label()}')
         for sk, kind, ident, sel, layers in self._jobs:
@@ -343,11 +357,13 @@ class ExportDialog(QDialog):
         self.log.appendPlainText('')
 
     def _browse(self):
+        """Lets the user pick the output folder."""
         d = QFileDialog.getExistingDirectory(self, 'Output folder', self.ed_out.text())
         if d:
             self.ed_out.setText(d)
 
     def _mode_label(self):
+        """Returns the label of the selected stream mode."""
         for value, label in STREAM_MODES:
             if value == self._mode:
                 return label
@@ -367,6 +383,7 @@ class ExportDialog(QDialog):
         self._plan()
 
     def _start(self):
+        """Validates the output folder and starts the batch worker."""
         out = self.ed_out.text().strip()
         if not out:
             QMessageBox.warning(self, 'Export', 'Choose an output folder.')
@@ -383,7 +400,9 @@ class ExportDialog(QDialog):
         self._tick.start()
         self._show_time()
         self.log.appendPlainText(f'Exporting to {out}')
-        self._worker = BatchWorker(self._sdats, self._jobs, out, self._rate, self._override, self.cb_mode.currentData() or STREAM_MODE_DEFAULT, self.chk_groups.isChecked())
+        self._worker = BatchWorker(
+            self._sdats, self._jobs, out, self._rate, self._override, self.cb_mode.currentData() or STREAM_MODE_DEFAULT, self.chk_groups.isChecked()
+        )
         self._worker.batch_progress.connect(self._on_progress)
         self._worker.archive_done.connect(self._on_archive_done)
         self._worker.batch_done.connect(self._on_done)
@@ -391,6 +410,7 @@ class ExportDialog(QDialog):
         self._worker.start()
 
     def _on_progress(self, done, total, res):
+        """Logs one finished item and updates the progress bar."""
         self.progress.setMaximum(total)
         self.progress.setValue(done)
         self._show_time()
@@ -408,9 +428,16 @@ class ExportDialog(QDialog):
         self.log.appendPlainText(line)
 
     def _on_archive_done(self, summary):
+        """Logs the summary line of a finished archive."""
         if summary.get('note'):
             self.log.appendPlainText(f"note: {summary['note']}")
-        self.log.appendPlainText(f"== {summary['arc_name']}: " f"{summary['ok'] + summary['loop']} WAV written " f"({summary['loop']} looping), {summary['empty']} empty" + (f", {summary['error']} errors" if summary['error'] else '') + (' - CANCELLED' if summary['cancelled'] else ''))
+        self.log.appendPlainText(
+            f"== {summary['arc_name']}: "
+            f"{summary['ok'] + summary['loop']} WAV written "
+            f"({summary['loop']} looping), {summary['empty']} empty"
+            + (f", {summary['error']} errors" if summary['error'] else '')
+            + (' - CANCELLED' if summary['cancelled'] else '')
+        )
         self.log.appendPlainText('')
 
     def _show_time(self):
@@ -426,12 +453,14 @@ class ExportDialog(QDialog):
             self.lbl_time.setText(text)
 
     def _finish_worker(self):
+        """Stops the timer and waits for the worker thread to end."""
         self._tick.stop()
         worker, self._worker = self._worker, None
         if worker is not None:
             worker.wait()
 
     def _on_done(self, _summaries):
+        """Logs the final state of the batch and turns the cancel button into Close."""
         self._finish_worker()
         elapsed = self._clock.elapsed() / 1000.0
         if self._cancelled:
@@ -447,12 +476,14 @@ class ExportDialog(QDialog):
         self.btn_cancel.setText('Close')
 
     def _on_failed(self, msg):
+        """Logs the failure message and turns the cancel button into Close."""
         self._finish_worker()
         self.log.appendPlainText(f'FAILED: {msg}')
         self.lbl_time.setText(f'failed after {_clock_text(self._clock.elapsed() / 1000.0)}')
         self.btn_cancel.setText('Close')
 
     def _cancel_or_close(self):
+        """Cancels a running batch, or closes the dialog when none runs."""
         if self._worker is not None:
             self._cancelled = True
             self._worker.cancel()
@@ -461,6 +492,7 @@ class ExportDialog(QDialog):
             self.reject()
 
     def closeEvent(self, event):
+        """Cancels a running batch before the dialog closes."""
         if self._worker is not None:
             self._cancelled = True
             self._worker.cancel()

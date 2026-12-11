@@ -4,11 +4,11 @@ import threading
 import time
 import numpy as np
 from PySide6.QtCore import QObject, Signal
-from ..engine.ctr import LiveRenderer as CtrLiveRenderer
-from ..engine.dse.synth import LiveRenderer as DseLiveRenderer
-from ..formats.ctr import KIND_LABEL
-from ..formats.dse import KIND_LABEL as DSE_KIND_LABEL
-from ..export import (
+from .._core import (
+    CTR_KIND_LABEL as KIND_LABEL,
+    DSE_KIND_LABEL,
+    CtrRenderer,
+    DseRenderer,
     RenderResult,
     render_ctr_one,
     render_dse_one,
@@ -27,7 +27,10 @@ from . import audio
 DSE_RATE = 32728 # native mixing rate
 
 class _ThreadWorker(QObject):
+    """Base for a worker thread that reports through Qt signals."""
+
     def __init__(self, parent=None):
+        """Creates the worker and its thread, which is not started yet."""
         super().__init__(parent)
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -40,6 +43,7 @@ class _ThreadWorker(QObject):
             self._thread.join()
 
     def _emit(self, sig, *args):
+        """Emits a signal, ignoring the error raised when its receiver is gone."""
         try:
             sig.emit(*args)
         except RuntimeError:
@@ -47,6 +51,13 @@ class _ThreadWorker(QObject):
 
     def _run(self):
         raise NotImplementedError
+
+def stream_layers(archive, sound):
+    """Returns the stereo layers of a stream, one when its file cannot be read."""
+    try:
+        return archive.stream_layers(sound)
+    except (LookupError, ValueError, OSError):
+        return 1
 
 CHECKPOINT_SECONDS = 4.0
 RACE_STEP_FRAMES = 8820
@@ -57,14 +68,17 @@ class _Checkpoints:
     """Thread-safe store of renderer snapshots, sorted by emitted frame."""
 
     def __init__(self):
+        """Creates an empty checkpoint store with its lock."""
         self._lock = threading.Lock()
         self._items = [] # (emitted, snapshot) pairs, sorted by emitted
 
     def add(self, snap):
+        """Stores a snapshot under its emitted frame."""
         with self._lock:
-            self._items.append((snap['emitted'], snap))
+            self._items.append((snap.emitted, snap))
 
     def nearest(self, target):
+        """Returns the latest snapshot at or before the target frame, or None."""
         with self._lock:
             best = None
             for em, snap in self._items:
@@ -81,6 +95,7 @@ class LiveWorker(_ThreadWorker):
     failed = Signal(object, str) # request key, error message
 
     def __init__(self, key, sdat, seqarc, entry, rate, resolver, parent=None):
+        """Stores the request and the sound data, with a cancel flag and a checkpoint store."""
         super().__init__(parent)
         self._key = key
         self._sdat = sdat
@@ -92,7 +107,6 @@ class LiveWorker(_ThreadWorker):
         self._ckpts = _Checkpoints()
         self._rbid = None
         self._variables = None
-        self._kind = None
         self._label = ''
         self._total = None # file length once the length pass is done
 
@@ -100,14 +114,12 @@ class LiveWorker(_ThreadWorker):
         self._cancel.set()
 
     def _new_renderer(self):
-        r = sequence_renderer(self._sdat, self._seqarc.blob, self._entry, self._rbid, self._rate, variables=self._variables)
-        self._kind = type(r)
-        return r
+        return sequence_renderer(self._sdat, self._seqarc.blob, self._entry, self._rbid, self._rate, variables=self._variables)
 
     def _reseed(self, target):
         """Return a renderer positioned at the target frame."""
         snap = self._ckpts.nearest(target)
-        r = self._kind.from_snapshot(snap) if snap is not None else self._new_renderer()
+        r = snap.snapshot() if snap is not None else self._new_renderer()
         r.fast_forward_to(target)
         return r
 
@@ -131,7 +143,7 @@ class LiveWorker(_ThreadWorker):
         block = parts[0] if len(parts) == 1 else np.concatenate(parts)
         if self._total is not None:
             # the file ends where the sound fell silent for good
-            block = block[:max(0, self._total - content_start)]
+            block = block[: max(0, self._total - content_start)]
             if not len(block):
                 return None, None
         return block, content_start
@@ -178,6 +190,7 @@ class LiveWorker(_ThreadWorker):
         return False
 
     def _run(self):
+        """Renders the sequence in blocks, pushing them to the live audio buffer until cancelled."""
         key, entry = self._key, self._entry
         if entry.offset is None:
             self._emit(self.meta, key, RenderResult(entry.index, entry.name, 'null'))
@@ -246,6 +259,7 @@ class CtrPreviewWorker(_ThreadWorker):
     failed = Signal(object, str)
 
     def __init__(self, key, archive, sound, rate, layer=None, parent=None):
+        """Stores the request for one 3DS sound render."""
         super().__init__(parent)
         self._key = key
         self._archive = archive
@@ -258,8 +272,9 @@ class CtrPreviewWorker(_ThreadWorker):
         self._cancel.set()
 
     def _run(self):
+        """Renders the sound and emits done, or failed on error, unless cancelled."""
         try:
-            res, _chans, _native_rate, _loop = render_ctr_one(self._archive, self._sound, self._rate, layer=self._layer)
+            res = render_ctr_one(self._archive, self._sound, self._rate, layer=self._layer)
         except Exception as exc:
             self._emit(self.failed, self._key, str(exc))
             return
@@ -274,6 +289,7 @@ class CtrLiveWorker(_ThreadWorker):
     failed = Signal(object, str) # request key, error message
 
     def __init__(self, key, archive, sound, rate, parent=None):
+        """Stores the request for one live 3DS sequence."""
         super().__init__(parent)
         self._key = key
         self._archive = archive
@@ -281,18 +297,17 @@ class CtrLiveWorker(_ThreadWorker):
         self._rate = rate
         self._cancel = threading.Event()
         self._ckpts = _Checkpoints()
-        self._args = None
 
     def cancel(self):
         self._cancel.set()
 
     def _new_renderer(self):
-        return CtrLiveRenderer(*self._args, loop_passes=2, base_vol=self._sound.volume)
+        return CtrRenderer(self._archive, self._sound, self._rate)
 
     def _reseed(self, target):
         """Return a renderer positioned at the target frame."""
         snap = self._ckpts.nearest(target)
-        r = CtrLiveRenderer.from_snapshot(snap) if snap is not None else self._new_renderer()
+        r = snap.snapshot() if snap is not None else self._new_renderer()
         r.fast_forward_to(target)
         return r
 
@@ -338,12 +353,14 @@ class CtrLiveWorker(_ThreadWorker):
                 audio.live_set_total(token, total, exact=True, loop_marks=marks)
             if total == 0 or not r.audible:
                 # nothing audible, report the reason from a one-shot render
-                res, _chans, _native_rate, _loop = render_ctr_one(self._archive, self._sound, self._rate, keep_audio=False)
+                res = render_ctr_one(self._archive, self._sound, self._rate, keep_audio=False)
                 self._emit(self.meta, self._key, res)
                 return
             ls = marks[0] / self._rate if marks else None
             le = marks[1] / self._rate if marks else None
-            res = RenderResult(self._sound.index, self._sound.name, 'loop' if marks else 'ok', KIND_LABEL[self._sound.kind], total / self._rate, ls, le, None)
+            res = RenderResult(
+                self._sound.index, self._sound.name, 'loop' if marks else 'ok', KIND_LABEL[self._sound.kind], total / self._rate, ls, le, None
+            )
             self._emit(self.meta, self._key, res)
         except Exception:
             pass
@@ -357,13 +374,13 @@ class CtrLiveWorker(_ThreadWorker):
         return False
 
     def _run(self):
-        key, sound = self._key, self._sound
+        """Renders the sequence in blocks, pushing them to the live audio buffer until cancelled."""
+        key = self._key
         try:
-            blob = self._archive.sequence_blob(sound)
+            renderer = self._new_renderer()
         except Exception as exc:
             self._emit(self.failed, key, str(exc))
             return
-        self._args = (blob, sound.start_offset, self._archive.sequence_lookup(sound), self._rate, sound.channel_prio or 64)
 
         token = audio.live_begin(self._rate)
 
@@ -372,7 +389,6 @@ class CtrLiveWorker(_ThreadWorker):
         if token is None or self._cancel.is_set():
             return
 
-        renderer = self._new_renderer()
         try:
             while not self._cancel.is_set():
                 target = audio.consume_seek(token)
@@ -418,6 +434,7 @@ class DseLiveWorker(_ThreadWorker):
     failed = Signal(object, str) # request key, error message
 
     def __init__(self, key, archive, entry, parent=None):
+        """Stores the request for one live DSE sequence at the DSE rate."""
         super().__init__(parent)
         self._key = key
         self._archive = archive
@@ -425,18 +442,17 @@ class DseLiveWorker(_ThreadWorker):
         self._rate = DSE_RATE
         self._cancel = threading.Event()
         self._ckpts = _Checkpoints()
-        self._args = (entry.events, entry.tpqn, entry.ntrk, entry.preset, entry.bank)
 
     def cancel(self):
         self._cancel.set()
 
     def _new_renderer(self):
-        return DseLiveRenderer(*self._args, out_rate=self._rate)
+        return DseRenderer(self._entry, self._rate)
 
     def _reseed(self, target):
         """Return a renderer positioned at the target frame."""
         snap = self._ckpts.nearest(target)
-        r = DseLiveRenderer.from_snapshot(snap) if snap is not None else self._new_renderer()
+        r = snap.snapshot() if snap is not None else self._new_renderer()
         r.fast_forward_to(target)
         return r
 
@@ -479,10 +495,12 @@ class DseLiveWorker(_ThreadWorker):
                 audio.live_set_total(token, total, exact=True)
             if total == 0:
                 # nothing audible, report the reason from a one-shot render
-                res, _audio, _rate, _loop = render_dse_one(self._archive, self._entry, self._rate, keep_audio=False)
+                res = render_dse_one(self._archive, self._entry, self._rate, keep_audio=False)
                 self._emit(self.meta, self._key, res)
                 return
-            res = RenderResult(self._entry.index, self._entry.name, 'ok', DSE_KIND_LABEL[self._entry.kind], total / self._rate, None, None, None, rate=self._rate)
+            res = RenderResult(
+                self._entry.index, self._entry.name, 'ok', DSE_KIND_LABEL[self._entry.kind], total / self._rate, None, None, None, rate=self._rate
+            )
             self._emit(self.meta, self._key, res)
         except Exception:
             pass
@@ -496,6 +514,7 @@ class DseLiveWorker(_ThreadWorker):
         return False
 
     def _run(self):
+        """Renders the sequence in blocks, pushing them to the live audio buffer until cancelled."""
         key = self._key
         token = audio.live_begin(self._rate)
 
@@ -540,6 +559,7 @@ class DsePreviewWorker(_ThreadWorker):
     failed = Signal(object, str)
 
     def __init__(self, key, archive, entry, parent=None):
+        """Stores the request for one DSE sound render."""
         super().__init__(parent)
         self._key = key
         self._archive = archive
@@ -550,8 +570,9 @@ class DsePreviewWorker(_ThreadWorker):
         self._cancel.set()
 
     def _run(self):
+        """Renders the sound and emits done, or failed on error, unless cancelled."""
         try:
-            res, _audio, _rate, _loop = render_dse_one(self._archive, self._entry, DSE_RATE)
+            res = render_dse_one(self._archive, self._entry, DSE_RATE)
         except Exception as exc:
             self._emit(self.failed, self._key, str(exc))
             return
@@ -566,6 +587,7 @@ class StrmPreviewWorker(_ThreadWorker):
     failed = Signal(object, str)
 
     def __init__(self, key, sdat, stream_id, name, parent=None):
+        """Stores the request for one SDAT stream decode."""
         super().__init__(parent)
         self._key = key
         self._sdat = sdat
@@ -577,8 +599,9 @@ class StrmPreviewWorker(_ThreadWorker):
         self._cancel.set()
 
     def _run(self):
+        """Decodes the stream and emits done, or failed on error, unless cancelled."""
         try:
-            res, _audio, _rate, _loop = render_strm_one(self._sdat, self._stream_id, self._name)
+            res = render_strm_one(self._sdat, self._stream_id, self._name)
         except Exception as exc:
             self._emit(self.failed, self._key, str(exc))
             return
@@ -595,6 +618,7 @@ class BatchWorker(_ThreadWorker):
     failed = Signal(str)
 
     def __init__(self, sdats, jobs, out_root, rate, override_map=None, stream_mode='multiple', group_all=False, parent=None):
+        """Stores the export jobs and options, with a cancel flag."""
         super().__init__(parent)
         self._sdats = sdats
         self._jobs = jobs
@@ -612,17 +636,20 @@ class BatchWorker(_ThreadWorker):
         return self._sdats[sk][1]
 
     def _seq_ids(self, sk, sel):
+        """Returns the sequence ids of a job, all of them when no selection is given."""
         if sel is not None:
             return sorted(sel)
         sdat = self._sdat(sk)
         return [sid for sid, _n, _b in sdat.sequence_list]
 
     def _strm_ids(self, sk, sel):
+        """Returns the stream ids of a job, all of them when no selection is given."""
         if sel is not None:
             return sorted(sel)
         return [sid for sid, _n, _v in self._sdat(sk).stream_list]
 
     def _job_size(self, sk, kind, ident, sel, layers=None):
+        """Returns the number of files a job writes, counting each stream layer as the stream mode says."""
         if kind == 'seq':
             return len(self._seq_ids(sk, sel))
         if kind == 'strm':
@@ -639,7 +666,7 @@ class BatchWorker(_ThreadWorker):
                     total += 1
                     continue
                 only = (layers or {}).get(s.index)
-                n = len(only) if only else sdat.stream_layers(s)
+                n = len(only) if only else stream_layers(sdat, s)
                 if n <= 1:
                     total += 1
                 elif self._stream_mode == 'multiple':
@@ -656,6 +683,7 @@ class BatchWorker(_ThreadWorker):
         return len(self._sdat(sk).seqarc(ident).entries)
 
     def _run(self):
+        """Runs every export job in order, pausing playback during the batch and resuming it afterwards."""
         resume_after = audio.state() == audio.PLAYING
         if resume_after:
             audio.pause()
@@ -672,15 +700,45 @@ class BatchWorker(_ThreadWorker):
                     self._emit(self.batch_progress, _base + done, grand_total, res)
 
                 if kind == 'carc':
-                    summary = rip_ctr_folder(sdat, ident, self._out_root, rate=self._rate, only=sel, layers=layers, stream_mode=self._stream_mode, all_groups=self._group_all, progress=progress, should_cancel=self._cancel.is_set)
+                    summary = rip_ctr_folder(
+                        sdat,
+                        ident,
+                        self._out_root,
+                        rate=self._rate,
+                        only=sel,
+                        layers=layers,
+                        stream_mode=self._stream_mode,
+                        all_groups=self._group_all,
+                        progress=progress,
+                        should_cancel=self._cancel.is_set,
+                    )
                 elif kind == 'dse':
-                    summary = rip_dse_folder(sdat, ident, self._out_root, rate=DSE_RATE, only=sel, progress=progress, should_cancel=self._cancel.is_set)
+                    summary = rip_dse_folder(
+                        sdat, ident, self._out_root, rate=DSE_RATE, only=sel, progress=progress, should_cancel=self._cancel.is_set
+                    )
                 elif kind == 'seq':
-                    summary = rip_sequences(sdat, self._seq_ids(sk, sel), self._out_root, rate=self._rate, override_map=self._override, progress=progress, should_cancel=self._cancel.is_set)
+                    summary = rip_sequences(
+                        sdat,
+                        self._seq_ids(sk, sel),
+                        self._out_root,
+                        rate=self._rate,
+                        override_map=self._override,
+                        progress=progress,
+                        should_cancel=self._cancel.is_set,
+                    )
                 elif kind == 'strm':
                     summary = rip_streams(sdat, self._strm_ids(sk, sel), self._out_root, progress=progress, should_cancel=self._cancel.is_set)
                 else:
-                    summary = rip_archive(sdat, ident, self._out_root, rate=self._rate, override_map=self._override, only=sel, progress=progress, should_cancel=self._cancel.is_set)
+                    summary = rip_archive(
+                        sdat,
+                        ident,
+                        self._out_root,
+                        rate=self._rate,
+                        override_map=self._override,
+                        only=sel,
+                        progress=progress,
+                        should_cancel=self._cancel.is_set,
+                    )
                 summaries.append(summary)
                 self._emit(self.archive_done, summary)
                 base += self._job_size(sk, kind, ident, sel, layers)

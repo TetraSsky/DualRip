@@ -16,7 +16,10 @@ BLOCKSIZE = 1024
 RING_SECONDS = 2.0
 
 class _Player:
+    """Output stream and buffer state of the preview player."""
+
     def __init__(self):
+        """Initializes the idle player with no buffer and no output stream."""
         self._lock = threading.Lock()
         self._stream = None
         self._stream_rate = None
@@ -28,7 +31,7 @@ class _Player:
         self._pos = 0 # playhead in frames
         self._filled = 0 # valid frames in _data, equal to the capacity when complete
         self._cap = 0
-        self._final = True # f while the stream is still being fed
+        self._final = True # False while the stream is still being fed
         self._epoch = 0 # incremented on every load, invalidates stale producers
         self._state = STOPPED
         self._loop = False
@@ -63,6 +66,7 @@ class _Player:
             return
 
         def run():
+            """Closes and reopens the output stream at the given rate."""
             with self._stream_lock:
                 try:
                     _sd._terminate()
@@ -75,6 +79,7 @@ class _Player:
         threading.Thread(target=run, daemon=True).start()
 
     def _callback(self, outdata, frames, _time, status):
+        """Fills one output block from the buffered or live audio."""
         try:
             with self._lock:
                 if self._live:
@@ -103,9 +108,9 @@ class _Player:
                             break
                         break
                     take = min(self._pos + frames - out, end)
-                    chunk = data[self._pos:take]
+                    chunk = data[self._pos : take]
                     m = len(chunk)
-                    outdata[out:out + m] = chunk
+                    outdata[out : out + m] = chunk
                     out += m
                     self._pos += m
                 outdata[out:] = 0
@@ -116,6 +121,7 @@ class _Player:
 
     # called with _lock held, from _callback
     def _callback_live(self, outdata, frames):
+        """Fills one output block from the live ring buffer."""
         if self._state != PLAYING or self._ring is None:
             outdata[:] = 0
             return
@@ -135,7 +141,7 @@ class _Player:
         else:
             first = R - start
             outdata[:first] = self._ring[start:R]
-            outdata[first:take] = self._ring[0:end - R]
+            outdata[first:take] = self._ring[0 : end - R]
             last = (end - R - 1) % R
         if take < frames:
             outdata[take:] = 0
@@ -206,8 +212,8 @@ class _Player:
                 first = R - start
                 self._ring[start:R] = block[:first]
                 self._cpos[start:R] = crange[:first]
-                self._ring[0:end - R] = block[first:take]
-                self._cpos[0:end - R] = crange[first:]
+                self._ring[0 : end - R] = block[first:take]
+                self._cpos[0 : end - R] = crange[first:]
             self._w += take
             prime = min(self._R, max(BLOCKSIZE * 2, int(self._rate * 0.08)))
             if self._armed_live and (self._w - self._rd) >= prime:
@@ -252,6 +258,7 @@ class _Player:
             return t
 
     def live_seek_pending(self, token):
+        """Returns whether a seek is pending for the token."""
         with self._lock:
             return token == self._epoch and self._seek_target is not None
 
@@ -279,16 +286,19 @@ class _Player:
                     self._loop_end = int(loop_marks[1])
 
     def loop_enabled(self):
+        """Returns whether looping is enabled."""
         with self._lock:
             return self._loop
 
     def loop_region(self):
+        """Returns the loop region as (start, end) frames, or None when there is none."""
         with self._lock:
             if self._loop_end > self._loop_start:
                 return (self._loop_start, self._loop_end)
             return None
 
     def is_live(self):
+        """Returns whether the player is in live ring mode."""
         with self._lock:
             return self._live
 
@@ -368,6 +378,7 @@ class _Player:
                 self._state = PLAYING
 
     def pause(self):
+        """Pauses playback at the current playhead."""
         with self._lock:
             if self._state == PLAYING:
                 self._state = PAUSED
@@ -388,20 +399,24 @@ class _Player:
             self._pos = 0
 
     def _total_locked(self):
+        """Returns the buffered length in frames, 0 without data."""
         if self._data is None:
             return 0
         return self._filled
 
     def seek(self, frame):
+        """Moves the playhead to a frame, clamped to the loaded data."""
         with self._lock:
             if self._data is not None:
                 self._pos = max(0, min(int(frame), self._total_locked()))
 
     def set_loop(self, enabled):
+        """Enables or disables looping over the loop region."""
         with self._lock:
             self._loop = bool(enabled)
 
     def unload(self):
+        """Releases the loaded buffer and invalidates pending producers."""
         with self._lock:
             self._live = False
             self._ring = None
@@ -422,10 +437,12 @@ class _Player:
             self._cond.notify() # wake the producer so it sees the new epoch
 
     def state(self):
+        """Returns the playback state, one of STOPPED, PLAYING or PAUSED."""
         with self._lock:
             return self._state
 
     def position(self):
+        """Returns the playhead in frames, or in content frames in live mode."""
         with self._lock:
             if self._live:
                 return self._cur_content
@@ -446,26 +463,32 @@ class _Player:
             return 0 if self._data is None else self._filled
 
     def is_final(self):
+        """Returns whether the buffered audio is complete."""
         with self._lock:
             return self._final
 
     def underruns(self):
+        """Returns the number of output underflows seen so far."""
         with self._lock:
             return self._underruns
 
     def set_volume(self, value):
+        """Sets the output gain, clamped to 0.0 to 1.0."""
         with self._lock:
             self._volume = max(0.0, min(1.0, float(value)))
 
     def volume(self):
+        """Returns the output gain."""
         with self._lock:
             return self._volume
 
     def rate(self):
+        """Returns the sample rate of the loaded audio."""
         with self._lock:
             return self._rate
 
     def shutdown(self):
+        """Releases the buffer and closes the output stream."""
         self.unload()
         with self._stream_lock:
             old, self._stream = self._stream, None

@@ -7,7 +7,7 @@
 [![Download](https://img.shields.io/github/v/release/tetrassky/dualrip?style=flat-square&logo=github&logoColor=white&label=Download)](https://github.com/TetraSsky/DualRip/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?style=flat-square&logo=python&logoColor=white&label=Python)](https://www.python.org/)
 [![NumPy](https://img.shields.io/badge/numpy-1.25%2B-blue?style=flat-square&logo=numpy&logoColor=white&label=NumPy)](https://pypi.org/project/numpy/)
-[![ndspy](https://img.shields.io/badge/ndspy-1.0%2B-blue?style=flat-square&logo=ndspy&logoColor=white&label=ndspy)](https://pypi.org/project/ndspy/)
+[![Rust](https://img.shields.io/badge/Rust-stable-blue?style=flat-square&logo=rust&logoColor=white&label=Rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square&logoColor=white&label=License)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square&logoColor=white&label=Platform)](#)
 [![Status](https://img.shields.io/badge/Status-Active-success?style=flat-square&logoColor=white&label=Status)](#)
@@ -52,11 +52,11 @@ Batch export with per-entry log, loop points and bank auto-resolution notes:
 ## Usage
 
 ```
-dualrip --file sound_data.sdat --archive all --out MyRip
-dualrip --file sound_data.sdat --sequence all --out MyMusic
-dualrip --file game.nds --archive-index 0 --archive all --out MyRip
-dualrip --file game.cia --folder all --out MyRip
-dualrip --file game.3ds --list
+DualRip-cli --file sound_data.sdat --archive all --out MyRip
+DualRip-cli --file sound_data.sdat --sequence all --out MyMusic
+DualRip-cli --file game.nds --archive-index 0 --archive all --out MyRip
+DualRip-cli --file game.cia --folder all --out MyRip
+DualRip-cli --file game.3ds --list
 ```
 
 | Option | Effect |
@@ -98,7 +98,7 @@ Layers are never mixed: the file's channels are the data, a mix would be a choic
 
 ## Credits
 
-Core is a Python port of the FeOS Sound System (fincs), via Naram Qashat's
+The DS engine is a port of the FeOS Sound System (fincs), via Naram Qashat's
 NCSF player ([in_xsf](https://github.com/CyberBotX/in_xsf)). Tables from
 Nintendo NNS driver disassembly. Adds two behaviors missing upstream:
 note-wait on endless notes (voice chaining) and portamento sweep on tied notes.
@@ -107,31 +107,32 @@ The 3DS CSEQ renderer is a separate, self-contained implementation.
 ## Code
 
 ```
-dualrip/formats/sdat/          SWAR/SWAV, SBNK, SDAT, NDS ROM extraction (parsing)
-dualrip/formats/ctr/           CSAR/CSEQ/CBNK/CWAR/CWSD/BCSTM, 3DS ROM extraction (parsing)
-dualrip/formats/dse/           SMDL/SEDL/SWDL/SADL, GFSA containers (parsing)
-dualrip/engine/sdat/           DS sequencer/channel/render, cprims + lookup tables (loose .sdat, or a ROM whose driver is not found)
-dualrip/engine/lle/            the ROM's own ARM7 sound driver run by an ARMv4T interpreter (DS renders), and the ARM CPU both consoles share
-dualrip/engine/lle3ds/         the game's own 3DS sound library run on an ARMv6K + VFP interpreter, with a DSP computed from its protocol (3DS sequence renders)
-dualrip/engine/ctr/            3DS CSEQ sequencer/channel/render, cprims + LUTs
-dualrip/engine/dse/            DSE synthesis
-dualrip/bankmap.py             static patch scan + auto bank resolution
-dualrip/export.py              WAV/manifest, public API: render_one / rip_archive / rip_sequences / rip_ctr_folder
-dualrip/cli.py, gui/           frontends
+rust/crates/dualrip-core/src/sdat/     SDAT, SWAR/SWAV, SBNK, STRM parsing and the DS sequencer/channel/render (loose .sdat, or a ROM whose driver is not found)
+rust/crates/dualrip-core/src/nds.rs    NDS ROM extraction
+rust/crates/dualrip-core/src/lle/      the ROM's own ARM7 sound driver run by an ARMv4T interpreter (DS renders), and the ARM CPU both consoles share
+rust/crates/dualrip-core/src/ctr/      CSAR/CSEQ/CBNK/CWAR/CWSD/BCSTM, 3DS ROM extraction and the CSEQ sequencer/channel/render
+rust/crates/dualrip-core/src/lle3ds/   the game's own 3DS sound library run on an ARMv6K + VFP interpreter, with a DSP computed from its protocol (3DS sequence renders)
+rust/crates/dualrip-core/src/dse/      SMDL/SEDL/SWDL/SADL, GFSA containers and the DSE synthesis
+rust/crates/dualrip-core/src/bankmap.rs  static patch scan + auto bank resolution
+rust/crates/dualrip-core/src/export.rs   WAV/manifest, single renders and batch exports
+rust/crates/dualrip-cli/               command line (DualRip-cli)
+rust/crates/dualrip-py/                Python module dualrip._core used by the GUI
+dualrip/gui/                           GUI (PySide6)
 ```
 
-A DS sound found in a ROM is rendered by the game's own ARM7 sound driver (`engine/lle`): DualRip runs the driver code and mixes the sound registers it writes, so nothing about the driver's behaviour is guessed. A loose `.sdat`, or a ROM whose driver is not found, falls back to the engine in `engine/sdat`.
+The whole engine is Rust. The `dualrip-core` crate parses, renders and exports, the command line is a thin binary over it, and the GUI reaches it through the `dualrip._core` module, so both frontends write the same files. Nothing outside `dualrip/gui/` imports Qt.
 
-A 3DS sequence found in a ROM is rendered the same way by the game's own sound library (`engine/lle3ds`): its ARM11 code (nw::snd, nn::snd) runs under a small kernel, and DualRip computes the DSP's audio frames from what the code writes to it, at the DSP's 32728 Hz. The library's entry points are found in the game's code itself. A loose `.bcsar`, or a game whose sound library is not found, falls back to the engine in `engine/ctr`.
+A DS sound found in a ROM is rendered by the game's own ARM7 sound driver (`lle/`): DualRip runs the driver code and mixes the sound registers it writes, so nothing about the driver's behaviour is guessed. A loose `.sdat`, or a ROM whose driver is not found, falls back to the engine in `sdat/`.
 
-Each console has a parsing half (`formats/<fmt>/`) and an engine half (`engine/<fmt>/`), split the same way: `sdat` for DS, `ctr` for 3DS. Deps go one way parsing never imports its engine the engine consumes parsed structures passed in (banks, wave samples, a bank-lookup callback), so `engine/*` never imports `formats/*`. `export.py` (DS) and the `CtrArchive` facade (3DS) bridge the two halves. Nothing outside `gui/` imports Qt. Golden tests in `tests/test_golden.py` pin both renderers bit-for-bit, one gate per format: `DUALRIP_TEST_SDAT` (DS), `DUALRIP_TEST_CTR` (3DS sequences, streams and layers, `DUALRIP_TEST_BOOT9` when the image is encrypted), `DUALRIP_TEST_STRM` and `DUALRIP_TEST_STRM_PCM8` (DS streams, PCM16 and PCM8)  `DUALRIP_TEST_DSE` (DS without an SDAT). Each half skips itself when its variable is unset, so a bare run stays green.
+A 3DS sequence found in a ROM is rendered the same way by the game's own sound library (`lle3ds/`): its ARM11 code (nw::snd, nn::snd) runs under a small kernel, and DualRip computes the DSP's audio frames from what the code writes to it, at the DSP's 32728 Hz. The library's entry points are found in the game's code itself. A loose `.bcsar`, or a game whose sound library is not found, falls back to the engine in `ctr/`.
+
+`cargo test --workspace` (in `rust/`) runs the core's unit tests. Golden tests in `tests/test_golden.py` pin the renders bit-for-bit through the Python module, one gate per format: `DUALRIP_TEST_SDAT` (DS), `DUALRIP_TEST_CTR` (3DS sequences, streams and layers, `DUALRIP_TEST_BOOT9` when the image is encrypted), `DUALRIP_TEST_STRM` and `DUALRIP_TEST_STRM_PCM8` (DS streams, PCM16 and PCM8), `DUALRIP_TEST_DSE` (DS without an SDAT). Each part skips itself when its variable is unset, so a bare run stays green.
 
 ## Requirements
 
 <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-blue?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
+<a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-blue?style=flat-square&logo=rust&logoColor=white" alt="Rust"></a>
 <a href="https://pypi.org/project/numpy/"><img src="https://img.shields.io/badge/numpy-1.25%2B-blue?style=flat-square&logo=numpy&logoColor=white" alt="NumPy"></a>
-<a href="https://pypi.org/project/ndspy/"><img src="https://img.shields.io/badge/ndspy-1.0%2B-blue?style=flat-square&logo=ndspy&logoColor=white" alt="ndspy"></a>
-<a href="https://pypi.org/project/pyctr/"><img src="https://img.shields.io/badge/pyctr-1.0%2B-blue?style=flat-square&logo=pyctr&logoColor=white" alt="pyctr"></a>
 <a href="https://pypi.org/project/PySide6/"><img src="https://img.shields.io/badge/PySide6-6.0%2B-blue?style=flat-square&logo=PySide6&logoColor=white" alt="PySide6"></a>
 <a href="https://pypi.org/project/sounddevice/"><img src="https://img.shields.io/badge/sounddevice-0.4%2B-blue?style=flat-square&logo=sounddevice&logoColor=white" alt="sounddevice"></a>
 
@@ -140,14 +141,13 @@ Decrypted `.cia`/`.3ds` files and loose `.bcsar` archives open with no extra req
 ## Build
 
 ```
-pip install -e .[gui] pyinstaller
+pip install -r requirements.txt pyinstaller
+python tools/build_core.py        # builds the dualrip._core module with cargo
 pyinstaller dualrip.spec          # dualrip_linux.spec / dualrip_macos.spec elsewhere
-pyinstaller dualrip_cli.spec      # console build: no Qt, no audio device
+cargo build --release -p dualrip-cli --manifest-path rust/Cargo.toml
 ```
 
-One-file build, bundles Python, PySide6 and the icon. `build_exe.bat` / `build_linux.sh` / `build_macos.sh` wrap the same command per platform.
+The GUI is a one-file build that bundles Python, PySide6, the Rust module and the icon. The command line is a single native binary (`rust/target/release/DualRip-cli`), with no Python, Qt or audio device. `build_exe.bat` / `build_linux.sh` / `build_macos.sh` run the same steps per platform and leave both in `dist/`.
+`pip install .[gui]` also works from source, with a Rust toolchain installed.
 Linux needs `libportaudio2` and the Qt xcb libs installed on the build machine (see the `apt-get` step in `.github/workflows/release.yml`).
 Pre-built binaries for Windows, Linux and macOS are available on the releases page.
-
-*(CLI builds are the same but without Qt or audio device).*
-

@@ -2,17 +2,7 @@
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPainter
-from PySide6.QtWidgets import (
-    QCheckBox,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QSlider,
-    QStyle,
-    QStyleOptionSlider,
-    QVBoxLayout,
-)
+from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QStyleOptionSlider, QVBoxLayout
 from . import audio
 
 POLL_MS = 40
@@ -21,16 +11,19 @@ class SeekSlider(QSlider):
     """Slider with a buffered range band and click-to-seek."""
 
     def __init__(self, *args):
+        """Starts the slider with the buffered band fully shown."""
         super().__init__(*args)
         self._buffered_frac = 1.0
 
     def set_buffered_fraction(self, frac):
+        """Sets the buffered share of the range, clamped to 0 to 1, and repaints on change."""
         frac = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
         if abs(frac - self._buffered_frac) > 0.002 or ((frac >= 1.0) != (self._buffered_frac >= 1.0)):
             self._buffered_frac = frac
             self.update()
 
     def paintEvent(self, event):
+        """Paints the buffered band under the slider groove."""
         super().paintEvent(event)
         if self._buffered_frac >= 1.0 or self.maximum() <= 0:
             return
@@ -44,6 +37,7 @@ class SeekSlider(QSlider):
         painter.end()
 
     def mousePressEvent(self, event):
+        """Moves the slider to the clicked position on a left click."""
         if event.button() == Qt.LeftButton:
             opt = QStyleOptionSlider()
             self.initStyleOption(opt)
@@ -58,10 +52,12 @@ class SeekSlider(QSlider):
 
 class PlayerBar(QFrame):
     """Play/pause/stop bar with a seek slider."""
-    play_clicked = Signal() # t main window decides what to render
-    loaded_changed = Signal(object) # e the cache key of the loaded track
+
+    play_clicked = Signal() # the main window decides what to render
+    loaded_changed = Signal(object) # cache key of the loaded track
 
     def __init__(self, parent=None):
+        """Builds the bar widgets and connects their signals."""
         super().__init__(parent)
         self.setFrameShape(QFrame.StyledPanel)
         self._loaded_key = None
@@ -128,11 +124,13 @@ class PlayerBar(QFrame):
         return self._loaded_key
 
     def _set_loaded_key(self, key):
+        """Stores the loaded key and emits loaded_changed when it changes."""
         if key != self._loaded_key:
             self._loaded_key = key
             self.loaded_changed.emit(key)
 
     def load_result(self, key, res, rate):
+        """Loads a render result into the audio backend and starts playback, returning whether it succeeded."""
         marks = None
         if res.loop_start is not None:
             marks = (round(res.loop_start * rate), round(res.loop_end * rate))
@@ -160,6 +158,7 @@ class PlayerBar(QFrame):
         audio.play()
 
     def clear(self):
+        """Unloads the track and resets the time display."""
         audio.unload()
         self._set_loaded_key(None)
         self._timer.stop()
@@ -170,11 +169,13 @@ class PlayerBar(QFrame):
         super().setEnabled(enabled and audio.available())
 
     def _fmt(self, frames):
+        """Formats a frame count as seconds with three decimals."""
         if self._rate <= 0:
             return '0.000'
         return f'{frames / self._rate:.3f}'
 
     def _poll(self):
+        """Updates the slider, the buffered band and the time label from the audio state."""
         total = audio.duration()
         buffered = audio.buffered()
         pos = audio.position()
@@ -198,6 +199,7 @@ class PlayerBar(QFrame):
         self.lbl_time.setText(f'{self._fmt(value)} / {self._fmt(audio.duration())} s')
 
     def _drag_finished(self):
+        """Seeks to the slider position when the drag ends."""
         self._dragging = False
         if audio.is_live():
             audio.request_seek(self.slider.value())

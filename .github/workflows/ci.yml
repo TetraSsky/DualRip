@@ -8,8 +8,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -e .[gui] pytest
-      - run: pytest tests/test_units.py -v
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check --manifest-path rust/Cargo.toml
+      - run: cargo test --workspace --release --manifest-path rust/Cargo.toml
+      - run: pip install numpy pytest
+      - run: python tools/build_core.py
+      - run: pytest tests/test_compare.py -v
       - run: pytest tests/test_golden.py -v
         env:
           DUALRIP_TEST_SDAT: ${{ secrets.DUALRIP_TEST_SDAT }}

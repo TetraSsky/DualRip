@@ -6,7 +6,8 @@ from PySide6.QtWidgets import QApplication
 from .main_window import MainWindow
 
 def _icon_path():
-    # f build first, then source tree
+    # frozen build first, then source tree
+    """Returns the path of the window icon, from the frozen build or the source tree."""
     if getattr(sys, '_MEIPASS', None):
         p = os.path.join(sys._MEIPASS, 'icon.ico')
         if os.path.exists(p):
@@ -15,6 +16,7 @@ def _icon_path():
     return os.path.normpath(os.path.join(here, '..', '..', 'icon.ico'))
 
 def main(argv=None):
+    """Runs the GUI and returns the exit code of its event loop."""
     app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName('DualRip')
     app.setOrganizationName('DualRip')
