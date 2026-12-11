@@ -6,7 +6,6 @@ import numpy as np
 from PySide6.QtCore import QObject, Signal
 from ..engine.ctr import LiveRenderer as CtrLiveRenderer
 from ..engine.dse.synth import LiveRenderer as DseLiveRenderer
-from ..engine.lle import LleRenderer
 from ..formats.ctr import KIND_LABEL
 from ..formats.dse import KIND_LABEL as DSE_KIND_LABEL
 from ..export import (
@@ -51,7 +50,6 @@ class _ThreadWorker(QObject):
 
 CHECKPOINT_SECONDS = 4.0
 RACE_STEP_FRAMES = 8820
-RACE_YIELD = 0.0005
 PRODUCE_CHUNK_FRAMES = 1024 # small chunks hand the GIL over often
 PRODUCE_YIELD = 0.001
 
@@ -138,7 +136,7 @@ class LiveWorker(_ThreadWorker):
                 return None, None
         return block, content_start
 
-    def _racer(self, token, yield_gil=True):
+    def _racer(self, token):
         """Run the renderer without audio output to record checkpoints, length and loop marks."""
         try:
             r = self._new_renderer()
@@ -152,8 +150,6 @@ class LiveWorker(_ThreadWorker):
                 if r.emitted >= next_ck and not r.finished:
                     self._ckpts.add(r.snapshot())
                     next_ck += interval
-                if yield_gil:
-                    time.sleep(RACE_YIELD)
             if self._cancel.is_set():
                 return
             total = r.emitted if r.cut is None else min(r.emitted, r.cut)
@@ -199,11 +195,8 @@ class LiveWorker(_ThreadWorker):
 
         token = audio.live_begin(self._rate)
 
-        if self._kind is LleRenderer:
-            # the length is measured in a background thread
-            threading.Thread(target=self._racer, args=(token, True), daemon=True).start()
-        else:
-            self._racer(token, yield_gil=False)
+        # length and loop marks are known before the first sample plays
+        self._racer(token)
 
         if token is None or self._cancel.is_set():
             return
@@ -323,7 +316,7 @@ class CtrLiveWorker(_ThreadWorker):
         block = parts[0] if len(parts) == 1 else np.concatenate(parts)
         return block, content_start
 
-    def _racer(self, token, yield_gil=True):
+    def _racer(self, token):
         """Run the renderer without audio output to record checkpoints, length and loop marks."""
         try:
             r = self._new_renderer()
@@ -337,8 +330,6 @@ class CtrLiveWorker(_ThreadWorker):
                 if r.emitted >= next_ck and not r.finished:
                     self._ckpts.add(r.snapshot())
                     next_ck += interval
-                if yield_gil:
-                    time.sleep(RACE_YIELD)
             if self._cancel.is_set():
                 return
             total = r.emitted
@@ -376,7 +367,7 @@ class CtrLiveWorker(_ThreadWorker):
 
         token = audio.live_begin(self._rate)
 
-        self._racer(token, yield_gil=False)
+        self._racer(token)
 
         if token is None or self._cancel.is_set():
             return
@@ -467,7 +458,7 @@ class DseLiveWorker(_ThreadWorker):
         block = parts[0] if len(parts) == 1 else np.concatenate(parts)
         return block, content_start
 
-    def _racer(self, token, yield_gil=True):
+    def _racer(self, token):
         """Run the renderer without audio output to record checkpoints and length."""
         try:
             r = self._new_renderer()
@@ -481,8 +472,6 @@ class DseLiveWorker(_ThreadWorker):
                 if r.emitted >= next_ck and not r.finished:
                     self._ckpts.add(r.snapshot())
                     next_ck += interval
-                if yield_gil:
-                    time.sleep(RACE_YIELD)
             if self._cancel.is_set():
                 return
             total = r.emitted
@@ -510,7 +499,7 @@ class DseLiveWorker(_ThreadWorker):
         key = self._key
         token = audio.live_begin(self._rate)
 
-        self._racer(token, yield_gil=False)
+        self._racer(token)
 
         if token is None or self._cancel.is_set():
             return

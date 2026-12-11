@@ -303,8 +303,11 @@ class CtrArchive:
         return cstm.StreamInfo(self._stream_bytes(s)).num_channels
 
     def stream_layers(self, s):
-        """Number of stereo layers of a streamed sound."""
-        return max(1, self.stream_channels(s) // 2)
+        """Number of stereo layers of a streamed sound, one when its file cannot be read."""
+        try:
+            return max(1, self.stream_channels(s) // 2)
+        except (LookupError, ValueError, OSError):
+            return 1
 
     def _render_engine(self, s, rate, stats=None, counted=True):
         """Sound rendered by the engine renderer as (native_rate, chans, loop)."""
