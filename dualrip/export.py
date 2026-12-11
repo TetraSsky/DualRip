@@ -351,7 +351,7 @@ def render_ctr_one(archive, sound, rate, keep_audio=True, layer=None):
     stats = {}
     try:
         native_rate, chans, loop = archive.render(sound, rate, stats, layer=layer)
-    except (LookupError, ValueError, NotImplementedError) as exc:
+    except (LookupError, ValueError, NotImplementedError, OSError) as exc:
         return (RenderResult(sound.index, sound.name, 'error', error=str(exc)), None, None, None)
     n = len(chans[0]) if chans else 0
     peak = max((abs(x) for ch in chans for x in ch), default=0)
