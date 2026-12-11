@@ -183,7 +183,7 @@ class DseArchive:
             native_rate, stereo, loop = sadl_mod.decode(entry.data)
             return stereo, native_rate, loop
         from ...engine.dse.synth import render
-        audio = render(entry.events, entry.tpqn, entry.ntrk, entry.preset, entry.bank, rate, drain_held=(entry.kind == 'sfx'), stats=stats)
+        audio = render(entry.events, entry.tpqn, entry.ntrk, entry.preset, entry.bank, rate, stats=stats)
         return audio, rate, None
 
 def _rom_file_names(rom):

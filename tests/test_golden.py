@@ -461,7 +461,7 @@ def test_empty_reason_dse(dse_archive, name):
     assert res.reason == EMPTY_GOLDEN_DSE[name]
 
 def test_live_matches_batch_dse(dse_archive):
-    """Check that the DSE live renderer matches the one-shot render and resumes mid-stream."""
+    """Check that the DSE live renderer matches the one-shot render and resumes mid-stream from a snapshot."""
     import numpy as np
     from dualrip.engine.dse.synth import LiveRenderer
     from dualrip.export import render_dse_one
@@ -478,11 +478,13 @@ def test_live_matches_batch_dse(dse_archive):
         pytest.skip('no short DSE effect in this archive')
 
     def renderer():
-        return LiveRenderer(entry.events, entry.tpqn, entry.ntrk, entry.preset, entry.bank, rate, drain_held=entry.kind == 'sfx')
+        return LiveRenderer(entry.events, entry.tpqn, entry.ntrk, entry.preset, entry.bank, rate)
 
     def run(target=None):
         r = renderer()
         if target is not None:
+            r.fast_forward_to(target // 2)
+            r = LiveRenderer.from_snapshot(r.snapshot())
             r.fast_forward_to(target)
         start = r.emitted
         parts = []
@@ -496,23 +498,15 @@ def test_live_matches_batch_dse(dse_archive):
     _res, batch, _rate, _loop = render_dse_one(dse_archive, entry, rate)
     batch = batch if batch is not None else np.zeros((0, 2), dtype=np.int16)
 
-    def trim(audio):
-        """Return the audio up to its last non-zero sample."""
-        if not len(audio):
-            return audio
-        loud = np.nonzero(np.abs(audio.astype(np.int32)).max(axis=1))[0]
-        return audio[:int(loud[-1]) + 1] if len(loud) else audio[:0]
-
     live, _start = run()
-    assert np.array_equal(trim(live), trim(batch))
-    assert len(live) - len(trim(live)) <= 4096 # the live renderer may carry one block of trailing silence
+    assert np.array_equal(live, batch)
 
     racer = renderer()
     racer.fast_forward_to(10 ** 9)
-    assert abs(racer.emitted - len(batch)) <= 4096
+    assert racer.emitted == len(batch)
 
     if len(batch) > 4000:
         mid = len(batch) // 2
         after, start = run(target=mid)
         assert start >= mid
-        assert np.array_equal(trim(after), trim(batch[start:]))
+        assert np.array_equal(after, batch[start:])

@@ -51,6 +51,7 @@ class LiveRenderer:
         self.recording = False
         self.tick0_ran = False
         self.ended_at = None
+        self.audible = False # a non-zero sample was rendered
         self.finished = False
 
     @staticmethod
@@ -75,6 +76,7 @@ class LiveRenderer:
             'recording': self.recording,
             'tick0_ran': self.tick0_ran,
             'ended_at': self.ended_at,
+            'audible': self.audible,
             'finished': self.finished,
             'cut': self.cut,
         }
@@ -94,6 +96,7 @@ class LiveRenderer:
         r.recording = snap['recording']
         r.tick0_ran = snap['tick0_ran']
         r.ended_at = snap['ended_at']
+        r.audible = snap['audible']
         r.finished = snap['finished']
         r.cut = snap['cut']
         return r
@@ -145,11 +148,13 @@ class LiveRenderer:
             self._observe()
             if self.finished: # the loop closed on samples already played
                 return None
+        # mixed until a sound is heard, so the length pass knows a silent render
+        mix = produce or (self.recording and not self.audible)
         order = [c for c in ply.channels if c.state != CS_NONE and c.reg.enable]
         for chn in order:
             chn.kill_after_block = False
         for chn in order:
-            res = chn.generate_block(n, produce)
+            res = chn.generate_block(n, mix)
             if res is not None:
                 l, r = res
                 if bl is None:
@@ -162,11 +167,13 @@ class LiveRenderer:
                 chn.kill()
         out = None
         if self.recording:
-            if produce:
+            if mix:
                 if bl is None:
                     bl = np.zeros(n, dtype=np.int64)
                     br = np.zeros(n, dtype=np.int64)
-                out = np.stack([np.clip(bl, -32768, 32767), np.clip(br, -32768, 32767)], axis=1).astype(np.int16)
+                block = np.stack([np.clip(bl, -32768, 32767), np.clip(br, -32768, 32767)], axis=1).astype(np.int16)
+                self.audible = self.audible or bool(block.any())
+                out = block if produce else None
             self.emitted += n
         self.total += n
         self.seconds_into += n * self.sps

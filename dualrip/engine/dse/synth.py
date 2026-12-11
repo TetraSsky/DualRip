@@ -151,46 +151,21 @@ class Voice:
             self.rel_at = self.epos
             self.rel_level = float(self._held_level(np.array([self.epos]))[0])
 
-    def skip(self, n):
-        """Advances n samples without synthesis, applying the same end rules as render."""
-        if self.dead:
-            return
-        if self.loop:
-            span = self.loop_end - self.loop_beg
-            p = self.pos + self.step * n
-            self.pos = p if p < self.loop_end else self.loop_beg + (p - self.loop_beg) % span
-            self.epos += n
-        else:
-            last = len(self.pcm) - 1
-            if self.step > 0:
-                alive = int(np.ceil((last - self.pos) / self.step))
-                alive = max(0, min(n, alive))
-            else:
-                alive = n
-            self.pos += self.step * n
-            self.epos += n
-            if alive < n:
-                self.dead = True
-        if self.rel_at is not None and (self.epos - self.rel_at) >= self.release_s:
-            self.dead = True
-
 class LiveRenderer:
-    """Resumable, seekable renderer of one DSE sequence."""
+    """Resumable, seekable renderer of one DSE sequence, its output equal to the whole render block after block."""
 
-    TAIL_SECONDS = 1.5 # release tail after the last event
     DRAIN_CHUNK = 0.01 # drain block length in seconds
     DRAIN_CAP = 18.0 # drain length limit in seconds
+    _FIELDS = ('events', 'tpqn', 'preset', 'bank', 'out_rate', 'master', 'bpm', 'sounding', 'cur_tick',
+        'ev_index', 'drained', 'held', 'emitted', 'finished')
 
-    def __init__(self, events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, drain_held=False, block=1024, stats=None):
+    def __init__(self, events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, stats=None):
         self.events = events
         self.tpqn = tpqn
-        self.ntrk = ntrk
         self.preset = preset
         self.bank = bank
         self.out_rate = out_rate
         self.master = master
-        self.drain_held = drain_held
-        self.block = block
         self.stats = stats
         self.prog = [0] * ntrk
         self.vol = [127] * ntrk
@@ -204,82 +179,36 @@ class LiveRenderer:
         self.sounding = 0 # voices created with a positive amplitude
         self.cur_tick = 0
         self.ev_index = 0
-        self.gap_left = 0
-        self.tail_left = int(out_rate * self.TAIL_SECONDS)
-        self.drain_left = 0
         self.drained = 0
-        self.audible_end = None # last non-zero sample
-        self.phase = 'tail' if not events else 'gap'
+        self.held = 0 # silent frames held back until a louder frame follows, dropped at the end
         self.emitted = 0
         self.finished = False
-        if events:
-            self.gap_left = self._gap_samples(events[0][0] - self.cur_tick)
-
-    def _gap_samples(self, dtick):
-        """Samples spanned by a tick delta at the current tempo."""
-        if dtick <= 0:
-            return 0
-        return int(self.out_rate * dtick * 60 / (self.bpm * self.tpqn))
 
     @staticmethod
-    def _share_memo(preset, bank):
-        """Deepcopy memo that keeps the preset and bank shared."""
-        return {id(preset): preset, id(bank): bank}
+    def _share_memo(preset, bank, voices):
+        """Deepcopy memo that keeps the preset, the bank and the sample arrays shared."""
+        memo = {id(preset): preset, id(bank): bank}
+        for v in voices:
+            memo[id(v.pcm)] = v.pcm
+        return memo
 
     def snapshot(self):
         """Snapshot of the render state as a dict."""
         state = (self.voices, self.active, self.prog, self.vol, self.expr, self.pan, self.bend, self.bend_range)
-        memo = self._share_memo(self.preset, self.bank)
-        for v in self.voices:
-            memo[id(v.pcm)] = v.pcm
-        voices, active, prog, vol, expr, pan, bend, bend_range = copy.deepcopy(state, memo)
-        return {
-            'events': self.events,
-            'tpqn': self.tpqn,
-            'ntrk': self.ntrk,
-            'preset': self.preset,
-            'bank': self.bank,
-            'out_rate': self.out_rate,
-            'master': self.master,
-            'drain_held': self.drain_held,
-            'block': self.block,
-            'stats': self.stats,
-            'prog': prog,
-            'vol': vol,
-            'expr': expr,
-            'pan': pan,
-            'bend': bend,
-            'bend_range': bend_range,
-            'bpm': self.bpm,
-            'voices': voices,
-            'sounding': self.sounding,
-            'active': active,
-            'cur_tick': self.cur_tick,
-            'ev_index': self.ev_index,
-            'gap_left': self.gap_left,
-            'tail_left': self.tail_left,
-            'drain_left': self.drain_left,
-            'drained': self.drained,
-            'audible_end': self.audible_end,
-            'phase': self.phase,
-            'emitted': self.emitted,
-            'finished': self.finished,
-        }
+        snap = {name: getattr(self, name) for name in self._FIELDS}
+        (snap['voices'], snap['active'], snap['prog'], snap['vol'], snap['expr'], snap['pan'], snap['bend'],
+            snap['bend_range']) = copy.deepcopy(state, self._share_memo(self.preset, self.bank, self.voices))
+        return snap
 
     @classmethod
     def from_snapshot(cls, snap):
         """Renderer rebuilt from a snapshot."""
         r = cls.__new__(cls)
-        for name in ('events', 'tpqn', 'ntrk', 'preset', 'bank', 'out_rate', 'master',
-            'drain_held', 'block', 'prog', 'vol', 'expr', 'pan', 'bend', 'bend_range',
-            'bpm', 'sounding', 'cur_tick', 'ev_index', 'gap_left', 'tail_left',
-            'drain_left', 'drained', 'audible_end', 'phase', 'emitted', 'finished'):
+        for name in cls._FIELDS:
             setattr(r, name, snap[name])
         state = (snap['voices'], snap['active'], snap['prog'], snap['vol'], snap['expr'], snap['pan'], snap['bend'], snap['bend_range'])
-        memo = cls._share_memo(snap['preset'], snap['bank'])
-        for v in snap['voices']:
-            memo[id(v.pcm)] = v.pcm
-        (r.voices, r.active, r.prog, r.vol, r.expr, r.pan, r.bend, r.bend_range) = copy.deepcopy(state, memo)
+        (r.voices, r.active, r.prog, r.vol, r.expr, r.pan, r.bend, r.bend_range) = copy.deepcopy(
+            state, cls._share_memo(snap['preset'], snap['bank'], snap['voices']))
         r.stats = None
         return r
 
@@ -352,73 +281,63 @@ class LiveRenderer:
             if v is not None:
                 v.release()
 
-    def _render(self, n, produce):
-        """Renders or skips n samples over every live voice."""
-        if produce:
-            buf = np.zeros((n, 2), dtype=np.float32)
-            for v in self.voices:
-                v.render(n, buf)
-            buf *= self.master
-            np.clip(buf, -32768, 32767, out=buf)
-            out = buf.astype(np.int16)
-        else:
-            for v in self.voices:
-                v.skip(n)
-            out = None
-        self.emitted += n
-        return out
+    def _mix(self, n):
+        """Int16 (n, 2) mix of every live voice over n samples, or None for an empty span."""
+        if n <= 0:
+            return None
+        buf = np.zeros((n, 2), dtype=np.float32)
+        for v in self.voices:
+            v.render(n, buf)
+        buf *= self.master
+        np.clip(buf, -32768, 32767, out=buf)
+        return buf.astype(np.int16)
+
+    def _emit(self, block, produce):
+        """Block handed out up to its last loud frame, the held silence going first."""
+        loud = np.nonzero(block.any(axis=1))[0]
+        if not len(loud):
+            self.held += len(block)
+            return None
+        last = int(loud[-1]) + 1
+        held, self.held = self.held, len(block) - last
+        self.emitted += held + last
+        if not produce:
+            return None
+        if held:
+            return np.concatenate((np.zeros((held, 2), dtype=np.int16), block[:last]))
+        return block[:last]
 
     def step(self, produce=True):
-        """Advances to the next block and returns an int16 (n, 2) block or None."""
-        while True:
-            if self.phase == 'done':
+        """Advances one block and returns its int16 (n, 2) frames, or None."""
+        while not self.finished:
+            if self.ev_index < len(self.events):
+                ev = self.events[self.ev_index]
+                dtick = ev[0] - self.cur_tick
+                if dtick > 0:
+                    n = int(self.out_rate * dtick * 60 / (self.bpm * self.tpqn))
+                    self.cur_tick = ev[0]
+                    block = self._mix(n)
+                    self.voices = [v for v in self.voices if not v.dead]
+                    if block is not None:
+                        return self._emit(block, produce)
+                    continue
+                self._apply_event()
+                if self.ev_index == len(self.events):
+                    self.voices = [v for v in self.voices if not v.dead]
+                continue
+            if not self.voices or self.drained >= int(self.out_rate * self.DRAIN_CAP):
                 self.finished = True
                 return None
-            if self.phase == 'gap':
-                n = self.gap_left
-                self.gap_left = 0
-                self.cur_tick = self.events[self.ev_index][0]
-                self.voices = [v for v in self.voices if not v.dead]
-                self.phase = 'event'
-                return self._render(n, produce)
-            if self.phase == 'event':
-                self._apply_event()
-                if self.ev_index < len(self.events):
-                    self.gap_left = self._gap_samples(self.events[self.ev_index][0] - self.cur_tick)
-                    self.phase = 'gap' if self.gap_left > 0 else 'event'
-                else:
-                    self.drain_left = 0
-                    self.phase = 'drain'
-                continue
-            if self.phase == 'drain':
-                if self.drain_left <= 0:
-                    self.voices = [v for v in self.voices if not v.dead]
-                    if not self.voices or self.drained >= int(self.out_rate * self.DRAIN_CAP):
-                        self.phase = 'done'
-                        if self.audible_end is not None:
-                            self.emitted = self.audible_end
-                        continue
-                    self.drain_left = int(self.out_rate * self.DRAIN_CHUNK)
-                n = min(self.drain_left, self.block)
-                self.drain_left -= n
-                self.drained += n
-                start = self.emitted
-                block_out = self._render(n, True)
-                loud = np.nonzero(np.abs(block_out.astype(np.int32)).max(axis=1))[0]
-                if len(loud):
-                    self.audible_end = start + int(loud[-1]) + 1
-                if not any(not v.dead for v in self.voices):
-                    self.phase = 'done'
-                out = block_out
-                if self.phase == 'done':
-                    end = self.audible_end if self.audible_end is not None else start
-                    keep = max(0, end - start)
-                    self.emitted = start + keep
-                    out = block_out[:keep] if keep else None
-                return out if produce else None
+            chunk = int(self.out_rate * self.DRAIN_CHUNK)
+            block = self._mix(chunk)
+            self.drained += chunk
+            self.voices = [v for v in self.voices if not v.dead]
+            if block is not None:
+                return self._emit(block, produce)
+        return None
 
     def fast_forward_to(self, target_sample):
-        """Advances silently until emitted reaches target_sample or the render ends."""
+        """Advances until emitted reaches target_sample or the render ends."""
         while not self.finished and self.emitted < target_sample:
             self.step(produce=False)
         return self.emitted
@@ -446,110 +365,12 @@ def bend_offset_q8(range_, bend):
     """Bend offset in 1/256 semitone units for a bend value and range."""
     return (range_ * bend) >> 5
 
-def render(events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, drain_held=False, stats=None):
+def render(events, tpqn, ntrk, preset, bank, out_rate=32728, master=0.7, stats=None):
     """Render a sequence of events to a stereo audio buffer."""
-    prog = [0] * ntrk
-    vol = [127] * ntrk
-    expr = [127] * ntrk
-    pan = [64] * ntrk
-    bend = [0] * ntrk
-    bend_range = [0] * ntrk # per-track bend range override, opcode 0xDB
-    bpm = 120
-    voices = []
-    active = {}
-    blocks = []
-
-    def pick_split(program, midi, vel):
-        pr = preset.programs.get(program)
-        if pr is None:
-            return None
-        for sp in pr.splits:
-            if sp.low_key <= midi <= sp.high_key and sp.low_vel <= vel <= sp.high_vel:
-                return pr, sp
-        return (pr, pr.splits[0]) if pr.splits else None
-
-    def render_gap(nsamp):
-        if nsamp <= 0:
-            return
-        buf = np.zeros((nsamp, 2), dtype=np.float32)
-        for v in voices:
-            v.render(nsamp, buf)
-        blocks.append(buf)
-
-    cur_tick = 0
-    for ev in events:
-        dtick = ev[0] - cur_tick
-        if dtick > 0:
-            render_gap(int(out_rate * dtick * 60 / (bpm * tpqn)))
-            cur_tick = ev[0]
-            voices[:] = [v for v in voices if not v.dead]
-        kind = ev[1]
-        if kind == 'tempo':
-            bpm = ev[2] or bpm
-        elif kind == 'prog':
-            prog[ev[2]] = ev[3]
-        elif kind == 'vol':
-            vol[ev[2]] = ev[3]
-        elif kind == 'expr':
-            expr[ev[2]] = ev[3]
-        elif kind == 'pan':
-            pan[ev[2]] = ev[3]
-        elif kind == 'bend':
-            # bend offset rescaled on every live voice of the track
-            bend[ev[2]] = ev[3]
-            for v in voices:
-                if v.tid == ev[2] and not v.dead:
-                    v.set_bend(bend_offset_q8(v.bend_range, ev[3]) / 256.0)
-        elif kind == 'bend_range':
-            # stored only, live voices keep their previous range
-            bend_range[ev[2]] = ev[3]
-        elif kind == 'on':
-            _t, _k, tid, midi, vel = ev
-            picked = pick_split(prog[tid], midi, vel)
-            if picked is None:
-                _count(stats, 'program not in preset')
-                continue
-            pr, sp = picked
-            sample = bank.samples.get(sp.sample_id)
-            if sample is None or sample.raw is None:
-                _count(stats, 'sample missing')
-                continue
-            semitones = midi - sp.root_key # coarse and fine tuning
-            amp = (vel / 127.0) * (sp.volume / 127.0 if sp.volume >= 0 else 1.0)
-            amp *= (pr.volume / 127.0) * (vol[tid] / 127.0) * (expr[tid] / 127.0)
-            if amp <= 0.0:
-                _count(stats, _mute_reason(vel, sp, pr, vol[tid], expr[tid]))
-            v = Voice(sample, sp, semitones, amp, pan[tid], out_rate)
-            v.tid = tid
-            # bend range of the split, unless the track overrides it
-            v.bend_range = bend_range[tid] or sp.bend_range
-            if bend[tid]:
-                v.set_bend(bend_offset_q8(v.bend_range, bend[tid]) / 256.0)
-            key = (tid, midi)
-            if key in active:
-                active[key].release()
-            active[key] = v
-            voices.append(v)
-        elif kind == 'off':
-            _t, _k, tid, midi = ev
-            v = active.pop((tid, midi), None)
-            if v is not None:
-                v.release()
-
-    chunk = int(out_rate * 0.01) # drain step, same as LiveRenderer
-    cap = int(out_rate * 18)
-    drained = 0
-    voices[:] = [v for v in voices if not v.dead]
-    while voices and drained < cap:
-        render_gap(chunk)
-        drained += chunk
-        voices[:] = [v for v in voices if not v.dead]
-    if not blocks:
-        return np.zeros((0, 2), dtype=np.int16)
-    audio = np.concatenate(blocks, axis=0)
-    audio *= master
-    np.clip(audio, -32768, 32767, out=audio)
-    audio = audio.astype(np.int16)
-    loud = np.nonzero(np.abs(audio.astype(np.int32)).max(axis=1))[0]
-    end = int(loud[-1]) + 1 if len(loud) else 0
-    return audio[:end]
+    r = LiveRenderer(events, tpqn, ntrk, preset, bank, out_rate, master, stats)
+    parts = []
+    while not r.finished:
+        out = r.step()
+        if out is not None:
+            parts.append(out)
+    return np.concatenate(parts) if parts else np.zeros((0, 2), dtype=np.int16)

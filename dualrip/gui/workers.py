@@ -96,6 +96,7 @@ class LiveWorker(_ThreadWorker):
         self._variables = None
         self._kind = None
         self._label = ''
+        self._total = None # file length once the length pass is done
 
     def cancel(self):
         self._cancel.set()
@@ -130,6 +131,11 @@ class LiveWorker(_ThreadWorker):
         if content_start is None:
             return None, None
         block = parts[0] if len(parts) == 1 else np.concatenate(parts)
+        if self._total is not None:
+            # the file ends where the sound fell silent for good
+            block = block[:max(0, self._total - content_start)]
+            if not len(block):
+                return None, None
         return block, content_start
 
     def _racer(self, token, yield_gil=True):
@@ -150,13 +156,14 @@ class LiveWorker(_ThreadWorker):
                     time.sleep(RACE_YIELD)
             if self._cancel.is_set():
                 return
-            total = r.emitted
+            total = r.emitted if r.cut is None else min(r.emitted, r.cut)
+            self._total = total
             marks = r.loop_marks
             looped = r.loop_detected
             if token is not None:
                 audio.live_set_total(token, total, exact=True, loop_marks=marks)
-            if total == 0:
-                # no content, report the reason from a one-shot render
+            if total == 0 or not r.audible:
+                # nothing audible, report the reason from a one-shot render
                 self._emit(self.meta, self._key, render_one(self._sdat, self._seqarc, self._entry, self._rate, self._resolver))
                 return
             ls = marks[0] / self._rate if marks else None
@@ -338,8 +345,8 @@ class CtrLiveWorker(_ThreadWorker):
             marks = r.loop_marks
             if token is not None:
                 audio.live_set_total(token, total, exact=True, loop_marks=marks)
-            if total == 0:
-                # no content, report the reason from a one-shot render
+            if total == 0 or not r.audible:
+                # nothing audible, report the reason from a one-shot render
                 res, _chans, _native_rate, _loop = render_ctr_one(self._archive, self._sound, self._rate, keep_audio=False)
                 self._emit(self.meta, self._key, res)
                 return
@@ -433,7 +440,7 @@ class DseLiveWorker(_ThreadWorker):
         self._cancel.set()
 
     def _new_renderer(self):
-        return DseLiveRenderer(*self._args, out_rate=self._rate, drain_held=self._entry.kind == 'sfx')
+        return DseLiveRenderer(*self._args, out_rate=self._rate)
 
     def _reseed(self, target):
         """Return a renderer positioned at the target frame."""
@@ -481,7 +488,7 @@ class DseLiveWorker(_ThreadWorker):
             total = r.emitted
             if token is not None:
                 audio.live_set_total(token, total, exact=True)
-            if total == 0 or not r.sounding:
+            if total == 0:
                 # nothing audible, report the reason from a one-shot render
                 res, _audio, _rate, _loop = render_dse_one(self._archive, self._entry, self._rate, keep_audio=False)
                 self._emit(self.meta, self._key, res)
