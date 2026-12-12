@@ -1,10 +1,11 @@
 //! 3DS sound sets: folders, rendering and export.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::ctr::arcfile::{self, Member};
 use crate::ctr::cbnk::Region;
 use crate::ctr::crypto::Boot9;
 use crate::ctr::csar::{safe, Csar, FileEntry};
@@ -13,7 +14,9 @@ use crate::ctr::cstm::{self, StreamInfo};
 use crate::ctr::cwave::parse_cwar;
 use crate::ctr::cwsd::{render_wsd, Cwsd};
 use crate::ctr::render::render_entry;
+use crate::ctr::request::{self, GainSets, Wave};
 use crate::ctr::sequencer::{BankSource, SampleRef};
+use crate::ctr::sndtable::{CurveSet, DirectionSet, Request, RequestTable, WaveBank, REQUEST_SOUND};
 use crate::ctr::sound::{build_group_variants, SoundContext, Variant};
 use crate::dse::Error;
 use crate::export::Pcm;
@@ -35,6 +38,18 @@ pub struct Sound {
     pub channel_prio: u8,
     pub wsd_index: u32,
     pub stream_path: Option<String>,
+    pub member: Option<Member>,
+    /// Table and position of a SREQ request.
+    pub request: Option<RequestRef>,
+}
+
+/// Where a request sound lives: its SREQ table and its position in that table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestRef {
+    /// Index of the table in the archive's request tables.
+    pub table: usize,
+    /// Position of the request in its table.
+    pub position: usize,
 }
 
 impl Sound {
@@ -43,6 +58,7 @@ impl Sound {
         match self.kind {
             "sequence" => "seq",
             "stream" => "strm",
+            "request" => "req",
             _ => "wsd",
         }
     }
@@ -86,6 +102,7 @@ pub struct KindCounts {
     pub seq: usize,
     pub wsd: usize,
     pub strm: usize,
+    pub req: usize,
 }
 
 /// Codec, channel count and native rate of a stream.
@@ -163,6 +180,20 @@ pub struct CtrArchive {
     pub csar_dir: String,
     /// The game's own sound driver, shared by the archives of one ROM and located on first use.
     pub driver: Option<Arc<DriverSource>>,
+    /// Path of each table folder of a loose archive, by folder key.
+    pub folder_paths: HashMap<String, String>,
+    /// The SREQ tables of a loose archive sorted by name, as (path, table).
+    pub request_tables: Vec<(String, RequestTable)>,
+    /// The SNDB banks of a loose archive sorted by name, as (path, bank), their index the bank number.
+    pub sound_banks: Vec<(String, WaveBank)>,
+    /// Bank number of each entry of each request table's bank list, None when the bank is not in the image.
+    pub request_banks: Vec<Vec<Option<usize>>>,
+    /// Sound index of each packed wave, by the table key of its path.
+    wave_sounds: HashMap<String, usize>,
+    /// The SCST distance curves of a loose archive.
+    pub curves: Option<CurveSet>,
+    /// The SDST direction curves of a loose archive.
+    pub directions: Option<DirectionSet>,
     /// Every group, from the archive then loose.
     groups: Vec<Variant>,
     files: Option<crate::lle3ds::SoundFiles>,
@@ -200,6 +231,13 @@ impl CtrArchive {
             romfs: None,
             csar_dir: String::new(),
             driver: None,
+            folder_paths: HashMap::new(),
+            request_tables: Vec::new(),
+            sound_banks: Vec::new(),
+            request_banks: Vec::new(),
+            wave_sounds: HashMap::new(),
+            curves: None,
+            directions: None,
             groups,
             files: None,
             variants,
@@ -207,31 +245,124 @@ impl CtrArchive {
         }
     }
 
-    /// Returns an archive made of loose streams, for a ROM without a CSAR.
-    pub fn from_streams(label: String, paths: Vec<String>, romfs: Arc<Mutex<crate::ctr::romrs::RomFs>>) -> CtrArchive {
-        let mut ordered: Vec<String> = paths;
-        ordered.sort_by_key(|path| {
-            let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-            (name, path.to_lowercase())
-        });
+    /// Returns an archive of the loose sound files of a ROM without a CSAR, grouped by the tables that list them.
+    pub fn from_loose(label: String, content: LooseContent, romfs: Arc<Mutex<crate::ctr::romrs::RomFs>>) -> CtrArchive {
+        let streams: Vec<(String, Option<Member>)> = content.streams.into_iter().map(|path| (path, None)).collect();
+        let waves: Vec<(String, Option<Member>)> = content.waves.into_iter().map(|(path, member)| (path, Some(member))).collect();
         let mut sounds = Vec::new();
-        for (index, path) in ordered.into_iter().enumerate() {
-            let name = path.rsplit('/').next().unwrap_or(&path).rsplit_once('.').map(|(stem, _)| stem.to_string()).unwrap_or_else(|| path.clone());
-            sounds.push(Sound {
-                index,
-                name,
-                kind: "stream",
-                file_id: index as u32,
-                player_id: 0,
-                volume: None,
-                bank_ids: Vec::new(),
-                start_offset: 0,
-                channel_prio: 0,
-                wsd_index: 0,
-                stream_path: Some(path),
+        // sound index of each stream or wave, by its lowercase path without extension
+        let mut by_key: HashMap<String, usize> = HashMap::new();
+        let mut ranges = Vec::new();
+        for mut items in [streams, waves] {
+            items.sort_by_key(|item| {
+                let (name, key) = loose_name(item);
+                (name.to_lowercase(), key)
             });
+            let first = sounds.len();
+            let mut seen: HashSet<String> = HashSet::new();
+            for item in items {
+                let index = sounds.len();
+                let (mut name, key) = loose_name(&item);
+                // sounds of different folders may share a file name
+                if !seen.insert(name.to_lowercase()) {
+                    name = format!("{name}_{index}");
+                }
+                by_key.entry(key).or_insert(index);
+                let (path, member) = item;
+                sounds.push(Sound {
+                    index,
+                    name,
+                    kind: "stream",
+                    file_id: index as u32,
+                    player_id: 0,
+                    volume: None,
+                    bank_ids: Vec::new(),
+                    start_offset: 0,
+                    channel_prio: 0,
+                    wsd_index: 0,
+                    stream_path: Some(path),
+                    member,
+                    request: None,
+                });
+            }
+            ranges.push(first..sounds.len());
         }
-        let folders = if sounds.is_empty() { Vec::new() } else { vec![Folder { key: "STRM".to_string(), folder_id: None, sounds: sounds.clone() }] };
+        let mut folders = Vec::new();
+        let mut folder_paths = HashMap::new();
+        let mut banks = content.banks;
+        banks.sort_by_key(|(path, _)| (table_name(path).to_lowercase(), path.to_lowercase()));
+        let bank_lists: Vec<(String, Vec<String>)> = banks.iter().map(|(path, bank)| (path.clone(), bank.waves())).collect();
+        for (prefix, tables, loose_key, range) in
+            [("STRQ", content.stream_tables, "STRM", ranges[0].clone()), ("SNDB", bank_lists, "SE", ranges[1].clone())]
+        {
+            let mut grouped: HashSet<usize> = HashSet::new();
+            let mut tables = tables;
+            tables.sort_by_key(|(path, _)| (table_name(path).to_lowercase(), path.to_lowercase()));
+            for (ordinal, (key, path, members)) in table_keys(prefix, tables).into_iter().enumerate() {
+                let mut indexes: Vec<usize> = members.iter().filter_map(|member| by_key.get(&table_key(member)).copied()).collect();
+                indexes.sort_unstable();
+                indexes.dedup();
+                grouped.extend(&indexes);
+                let mut members: Vec<Sound> = indexes.iter().map(|&index| sounds[index].clone()).collect();
+                members.sort_by_key(|sound| sound.name.to_lowercase());
+                if prefix == "SNDB" {
+                    for sound in &mut members {
+                        sound.bank_ids = vec![ordinal as u32];
+                    }
+                }
+                folder_paths.insert(key.clone(), path.replace('\\', "/"));
+                folders.push(Folder { key, folder_id: Some(ordinal), sounds: members });
+            }
+            let rest: Vec<Sound> = range.filter(|index| !grouped.contains(index)).map(|index| sounds[index].clone()).collect();
+            if !rest.is_empty() {
+                folders.push(Folder { key: loose_key.to_string(), folder_id: None, sounds: rest });
+            }
+        }
+        // requests play from the banks their table lists
+        let bank_numbers: HashMap<String, usize> = banks.iter().enumerate().map(|(number, (path, _))| (table_key(path), number)).collect();
+        let mut request_tables = content.request_tables;
+        request_tables.sort_by_key(|(path, _)| (table_name(path).to_lowercase(), path.to_lowercase()));
+        let request_banks: Vec<Vec<Option<usize>>> =
+            request_tables.iter().map(|(_, table)| table.banks.iter().map(|path| bank_numbers.get(&table_key(path)).copied()).collect()).collect();
+        let named: Vec<(String, String, usize)> =
+            table_keys("SREQ", request_tables.iter().enumerate().map(|(index, (path, _))| (path.clone(), index)).collect());
+        for (ordinal, (key, path, table_index)) in named.into_iter().enumerate() {
+            let table = &request_tables[table_index].1;
+            let mut members = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (position, request) in table.requests.iter().enumerate().filter(|(_, request)| request.kind == REQUEST_SOUND) {
+                let bank = request_banks[table_index].get(request.bank as usize).copied().flatten();
+                let wave = bank
+                    .and_then(|number| {
+                        let bank = &banks[number].1;
+                        let draw = request::draws(bank, request)[0];
+                        request::select(bank, request, draw).first().map(|&region| table_name(&bank.regions[region].wave))
+                    })
+                    .unwrap_or_else(|| format!("REQ_{}", request.id));
+                // requests of one table may play the same wave
+                let name = if seen.insert(wave.to_lowercase()) { wave } else { format!("{wave}_{}", request.id) };
+                let index = sounds.len();
+                let sound = Sound {
+                    index,
+                    name,
+                    kind: "request",
+                    file_id: index as u32,
+                    player_id: 0,
+                    volume: None,
+                    bank_ids: bank.map(|number| vec![number as u32]).unwrap_or_default(),
+                    start_offset: 0,
+                    channel_prio: 0,
+                    wsd_index: 0,
+                    stream_path: None,
+                    member: None,
+                    request: Some(RequestRef { table: table_index, position }),
+                };
+                sounds.push(sound.clone());
+                members.push(sound);
+            }
+            folder_paths.insert(key.clone(), path.replace('\\', "/"));
+            folders.push(Folder { key, folder_id: Some(ordinal), sounds: members });
+        }
         CtrArchive {
             label,
             csar: None,
@@ -245,6 +376,13 @@ impl CtrArchive {
             romfs: Some(romfs),
             csar_dir: String::new(),
             driver: None,
+            folder_paths,
+            request_tables,
+            sound_banks: banks,
+            request_banks,
+            wave_sounds: by_key,
+            curves: content.curves,
+            directions: content.directions,
             groups: Vec::new(),
             files: None,
             variants: HashMap::new(),
@@ -267,6 +405,13 @@ impl CtrArchive {
             romfs: self.romfs.clone(),
             csar_dir: self.csar_dir.clone(),
             driver: self.driver.clone(),
+            folder_paths: self.folder_paths.clone(),
+            request_tables: self.request_tables.clone(),
+            sound_banks: self.sound_banks.clone(),
+            request_banks: self.request_banks.clone(),
+            wave_sounds: self.wave_sounds.clone(),
+            curves: self.curves.clone(),
+            directions: self.directions.clone(),
             groups: Vec::new(),
             files: None,
             variants: self.variants.clone(),
@@ -285,7 +430,9 @@ impl CtrArchive {
     fn stream_bytes(&self, sound: &Sound) -> Result<Vec<u8>, Error> {
         if let Some(path) = &sound.stream_path {
             let Some(romfs) = &self.romfs else { return Err(Error::Truncated) };
-            return romfs.lock().unwrap().read_file(path);
+            let Some(member) = &sound.member else { return romfs.lock().unwrap().read_file(path) };
+            let packed = romfs.lock().unwrap().read_range(path, u64::from(member.offset), member.packed_size as usize)?;
+            return arcfile::unpack(member, &packed);
         }
         let Some(csar) = &self.csar else { return Err(Error::Truncated) };
         let Some(entry) = csar.files.get(sound.file_id as usize) else {
@@ -302,10 +449,38 @@ impl CtrArchive {
         romfs.lock().unwrap().read_file(&full)
     }
 
+    /// Returns the request a request sound plays, with the number of the bank it plays from.
+    pub fn request_of(&self, sound: &Sound) -> Option<(&Request, Option<usize>)> {
+        let place = sound.request?;
+        let request = self.request_tables.get(place.table)?.1.requests.get(place.position)?;
+        let bank = self.request_banks.get(place.table)?.get(request.bank as usize).copied().flatten();
+        Some((request, bank))
+    }
+
+    /// Returns the bank number and, for each variant, the region indices a request sound plays, empty when its bank lacks the key.
+    pub fn request_regions(&self, sound: &Sound) -> Option<(usize, Vec<Vec<usize>>)> {
+        let (request, bank) = self.request_of(sound)?;
+        let bank = bank?;
+        let wave_bank = &self.sound_banks[bank].1;
+        let variants = request::draws(wave_bank, request).into_iter().map(|draw| request::select(wave_bank, request, draw)).collect();
+        Some((bank, variants))
+    }
+
+    /// Returns the number of draws a request sound has, one when it does not draw.
+    pub fn request_variants(&self, sound: &Sound) -> usize {
+        self.request_regions(sound).map_or(1, |(_, variants)| variants.len().max(1))
+    }
+
+    /// Returns the sound of the packed wave a bank region plays.
+    pub fn region_wave(&self, bank: usize, region: usize) -> Option<&Sound> {
+        let wave = &self.sound_banks.get(bank)?.1.regions.get(region)?.wave;
+        self.sound(*self.wave_sounds.get(&table_key(wave))?)
+    }
+
     /// Returns the stereo layers of one streamed sound.
     pub fn stream_layers(&self, sound: &Sound) -> Result<usize, Error> {
         let data = self.stream_bytes(sound)?;
-        let info = crate::ctr::cstm::parse_info(&data)?;
+        let info = cstm::parse_stream(&data)?;
         Ok((usize::from(info.num_channels) / 2).max(1))
     }
 
@@ -321,15 +496,21 @@ impl CtrArchive {
             match sound.kind_label() {
                 "seq" => counts.seq += 1,
                 "strm" => counts.strm += 1,
+                "req" => counts.req += 1,
                 _ => counts.wsd += 1,
             }
         }
         counts
     }
 
-    /// Returns the RomFS folder of a loose stream, empty for archive-backed sounds.
+    /// Returns the folder of a loose stream, or of a wave inside its ARC container, empty for archive-backed sounds.
     pub fn stream_dir(&self, index: usize) -> String {
-        match self.sound(index).and_then(|sound| sound.stream_path.as_deref()) {
+        let sound = self.sound(index);
+        if let Some(member) = sound.and_then(|sound| sound.member.as_ref()) {
+            let path = member.name.replace('\\', "/");
+            return path.rsplit_once('/').map(|(dir, _)| format!("/{dir}")).unwrap_or_default();
+        }
+        match sound.and_then(|sound| sound.stream_path.as_deref()) {
             Some(path) => match path.rfind('/') {
                 Some(0) => "/".to_string(),
                 Some(at) => path[..at].to_string(),
@@ -339,9 +520,27 @@ impl CtrArchive {
         }
     }
 
+    /// Returns the file formats of a folder's streams, BCSTM or MCA, joined in order.
+    pub fn folder_format(&self, key: &str) -> String {
+        let Some(folder) = self.folders.iter().find(|folder| folder.key == key) else { return String::new() };
+        let mut formats: Vec<String> = folder
+            .sounds
+            .iter()
+            .map(|sound| match (&sound.member, &sound.stream_path) {
+                (Some(_), _) => "MCA".to_string(),
+                (None, None) if sound.request.is_some() => "MCA".to_string(),
+                (None, Some(path)) => path.rsplit_once('.').map(|(_, ext)| ext.to_uppercase()).unwrap_or_default(),
+                (None, None) => "BCSTM".to_string(),
+            })
+            .collect();
+        formats.sort();
+        formats.dedup();
+        formats.join(", ")
+    }
+
     /// Returns the codec, channel count and native rate of a stream, None when it cannot be read.
     pub fn stream_format(&self, sound: &Sound) -> Option<StreamFormat> {
-        let info = cstm::parse_info(&self.stream_bytes(sound).ok()?).ok()?;
+        let info = cstm::parse_stream(&self.stream_bytes(sound).ok()?).ok()?;
         let codec = match info.codec {
             0 => "PCM8".to_string(),
             1 => "PCM16".to_string(),
@@ -354,7 +553,7 @@ impl CtrArchive {
 
     /// Returns the parsed header of a streamed sound.
     pub fn stream_info(&self, sound: &Sound) -> Result<StreamInfo, Error> {
-        cstm::parse_info(&self.stream_bytes(sound)?)
+        cstm::parse_stream(&self.stream_bytes(sound)?)
     }
 
     /// Returns the number of waves of one wave archive, read without decoding samples.
@@ -501,13 +700,30 @@ impl CtrArchive {
         match sound.kind_label() {
             "strm" => {
                 let data = self.stream_bytes(sound)?;
-                let (info, channels) = crate::ctr::cstm::decode(&data)?;
+                let (info, channels) = cstm::decode_stream(&data)?;
                 let loop_points = if info.loop_flag != 0 { Some((info.loop_start, info.sample_count)) } else { None };
                 let channels = match layer {
                     Some(index) => channels.iter().skip(index * 2).take(2).cloned().collect(),
                     None => channels,
                 };
                 Ok(Rendered { native_rate: info.sample_rate, channels, loop_points })
+            }
+            "req" => {
+                let place = sound.request.ok_or(Error::Truncated)?;
+                let table = &self.request_tables.get(place.table).ok_or(Error::Truncated)?.1;
+                let banks: Vec<Option<&WaveBank>> = self.request_banks[place.table]
+                    .iter()
+                    .map(|number| number.and_then(|number| self.sound_banks.get(number)).map(|(_, bank)| bank))
+                    .collect();
+                let sets = GainSets { curves: self.curves.as_ref(), directions: self.directions.as_ref() };
+                let mut wave_of = |path: &str| -> Result<Wave, Error> {
+                    let index = *self.wave_sounds.get(&table_key(path)).ok_or_else(|| Error::Text(format!("wave {path} not in the image")))?;
+                    let wave = self.sound(index).ok_or(Error::Truncated)?;
+                    let (info, channels) = cstm::decode_stream(&self.stream_bytes(wave)?)?;
+                    Ok(Wave { channels, rate: info.sample_rate, looping: info.loop_flag != 0 })
+                };
+                let (left, right) = request::render(table, place.position, &banks, sets, layer.unwrap_or(0), rate, &mut wave_of)?;
+                Ok(Rendered { native_rate: rate as u32, channels: vec![left, right], loop_points: None })
             }
             "seq" => {
                 if let Some(rendered) = self.render_lle(sound) {
@@ -548,6 +764,69 @@ impl CtrArchive {
     }
 }
 
+/// The loose sound files of a ROM without a CSAR, gathered by the opener.
+#[derive(Default)]
+pub struct LooseContent {
+    /// RomFS paths of the loose .bcstm and .mca streams.
+    pub streams: Vec<String>,
+    /// Waves packed in ARC containers, as (container path, member).
+    pub waves: Vec<(String, Member)>,
+    /// SNDB banks, as (path, bank).
+    pub banks: Vec<(String, WaveBank)>,
+    /// STRQ tables, as (path, stream names).
+    pub stream_tables: Vec<(String, Vec<String>)>,
+    /// SREQ tables, as (path, table).
+    pub request_tables: Vec<(String, RequestTable)>,
+    /// The SCST distance curves.
+    pub curves: Option<CurveSet>,
+    /// The SDST direction curves.
+    pub directions: Option<DirectionSet>,
+}
+
+/// Returns the lowercase slash path without extension a table uses to name a sound file.
+pub fn table_key(path: &str) -> String {
+    let path = path.replace('\\', "/").to_lowercase();
+    let path = path.trim_start_matches('/');
+    let file_start = path.rfind('/').map_or(0, |at| at + 1);
+    match path[file_start..].rfind('.') {
+        Some(dot) => path[..file_start + dot].to_string(),
+        None => path.to_string(),
+    }
+}
+
+/// Returns the folder key, path and payload of each table, the key made of the prefix and the table's file name, kept unique.
+fn table_keys<T>(prefix: &str, tables: Vec<(String, T)>) -> Vec<(String, String, T)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(tables.len());
+    for (ordinal, (path, payload)) in tables.into_iter().enumerate() {
+        let mut name = table_name(&path);
+        // tables of different folders may share a file name
+        if !seen.insert(name.to_lowercase()) {
+            name = format!("{name}_{ordinal}");
+        }
+        out.push((format!("{prefix}/{name}"), path, payload));
+    }
+    out
+}
+
+/// Returns the last component of a table path.
+fn table_name(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+/// Returns the display name and table key of a loose stream or of a wave in its container.
+fn loose_name((path, member): &(String, Option<Member>)) -> (String, String) {
+    let key = table_key(member.as_ref().map_or(path.as_str(), |member| member.name.as_str()));
+    let name = match member {
+        Some(member) => table_name(&member.name),
+        None => {
+            let file = table_name(path);
+            file.rsplit_once('.').map(|(stem, _)| stem.to_string()).unwrap_or(file)
+        }
+    };
+    (name, key)
+}
+
 /// Reads one external file of a loose archive, with its error as a text on failure.
 fn read_loose(path: &Path) -> Result<Vec<u8>, Error> {
     std::fs::read(path).map_err(|error| match error.kind() {
@@ -573,6 +852,8 @@ pub fn sounds(csar: &Csar) -> Vec<Sound> {
             channel_prio: sound.channel_prio.unwrap_or(0),
             wsd_index: sound.wsd_index,
             stream_path: None,
+            member: None,
+            request: None,
         })
         .collect()
 }
@@ -743,6 +1024,8 @@ mod tests {
             channel_prio: 64,
             wsd_index: 0,
             stream_path: None,
+            member: None,
+            request: None,
         };
         assert_eq!(sound.bank_cell(), "4, 9");
         assert_eq!(sound.kind_label(), "seq");

@@ -703,7 +703,7 @@ fn run_ctr_rom(args: &Args, path: &Path) -> ExitCode {
             return ExitCode::from(1);
         }
         Err(OpenError::NoCtrSound { .. }) => {
-            eprintln!("error: no .bcsar archive or .bcstm stream found in {}", path.display());
+            eprintln!("error: no .bcsar archive or .bcstm/.mca stream found in {}", path.display());
             return ExitCode::from(1);
         }
         Err(OpenError::Image(text)) => {

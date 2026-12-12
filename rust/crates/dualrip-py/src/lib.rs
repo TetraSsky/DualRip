@@ -60,8 +60,14 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("Boot9RequiredError", py.get_type::<Boot9RequiredError>())?;
     m.add("FIN_BYTE", PyBytes::new(py, &[0xFF]))?;
-    m.add("CTR_KIND_LABEL", string_dict(py, &[("sequence", "seq"), ("wave", "wsd"), ("stream", "strm")])?)?;
-    m.add("CTR_KIND_TITLE", string_dict(py, &[("seq", "Sequence sound (CSEQ)"), ("wsd", "Wave sound (CWSD)"), ("strm", "Stream (BCSTM)")])?)?;
+    m.add("CTR_KIND_LABEL", string_dict(py, &[("sequence", "seq"), ("wave", "wsd"), ("stream", "strm"), ("request", "req")])?)?;
+    m.add(
+        "CTR_KIND_TITLE",
+        string_dict(
+            py,
+            &[("seq", "Sequence sound (CSEQ)"), ("wsd", "Wave sound (CWSD)"), ("strm", "Stream (BCSTM)"), ("req", "Sound effect (SREQ)")],
+        )?,
+    )?;
     m.add("DSE_KIND_LABEL", string_dict(py, &[("seq", "Music sequence (SMDL)"), ("sfx", "Sound effect (SEDL)"), ("stream", "Stream (SADL)")])?)?;
     sdat::register(m)?;
     ctr::register(m)?;

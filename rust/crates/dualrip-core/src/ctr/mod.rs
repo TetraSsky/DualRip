@@ -1,5 +1,7 @@
 //! 3DS sound engine: CSAR container, sequence and channel drivers.
 
+/// Capcom ARC containers: the entry table and zlib-packed members.
+pub mod arcfile;
 /// Sound sets: folders, rendering and export.
 pub mod archive;
 /// CBNK instrument banks: wave table, instrument trees and velocity regions.
@@ -18,12 +20,18 @@ pub mod cstm;
 pub mod cwave;
 /// CWSD wave tables and wave-sound items.
 pub mod cwsd;
+/// MADP streams: header and channel coefficients, decoded as CSTM blocks.
+pub mod mca;
 /// Render entry points: a resumable CSEQ renderer and the whole-entry render.
 pub mod render;
+/// Rendering of SREQ requests the way the game plays them.
+pub mod request;
 /// ROM containers: NCSD/NCCH, RomFS and CA content, read from disk.
 pub mod romrs;
 /// CSEQ sequencer: command grammar, player and track interpreter.
 pub mod sequencer;
+/// Capcom sound tables: SNDB wave banks, SREQ request tables and STRQ stream tables.
+pub mod sndtable;
 /// Sound resolution: file lookup through the CSAR, group variants and banks.
 pub mod sound;
 /// CSEQ software voice state, release and reset.
@@ -181,7 +189,7 @@ mod archive_tests {
     fn a_csar_archive_exposes_its_metadata() {
         let csar = Arc::new(Csar::parse(super::tests::sample_archive()).unwrap());
         let archive = CtrArchive::new("rom.3ds".to_string(), csar, &[]);
-        assert_eq!(archive.counts(), KindCounts { seq: 1, wsd: 0, strm: 0 });
+        assert_eq!(archive.counts(), KindCounts { seq: 1, wsd: 0, strm: 0, req: 0 });
         let sound = archive.sound(0).expect("sound 0");
         assert_eq!(sound.name, "SEQ_A");
         assert_eq!(archive.sounds.len(), 1);

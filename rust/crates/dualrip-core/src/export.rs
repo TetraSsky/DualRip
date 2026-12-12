@@ -1003,16 +1003,23 @@ pub fn rip_streams(
 
 /// Returns the stereo layers a sound has, one for anything but a multi-channel stream.
 fn layer_count(archive: &CtrArchive, sound: &CtrSound) -> usize {
-    if sound.kind_label() == "strm" {
-        archive.stream_layers(sound).unwrap_or(1)
-    } else {
-        1
+    match sound.kind_label() {
+        "strm" => archive.stream_layers(sound).unwrap_or(1),
+        "req" => archive.request_variants(sound),
+        _ => 1,
     }
 }
 
 /// Returns the number of files a sound produces in the chosen stream mode.
 fn stream_files(archive: &CtrArchive, sound: &CtrSound, layers: Option<&HashMap<usize, BTreeSet<usize>>>, mode: StreamMode) -> usize {
     let n = layer_count(archive, sound);
+    if sound.kind_label() == "req" {
+        // a request writes one file per draw, whatever the stream mode
+        return match layers.and_then(|wanted| wanted.get(&sound.index)) {
+            Some(wanted) if !wanted.is_empty() => wanted.len(),
+            _ => n,
+        };
+    }
     if n <= 1 {
         return 1;
     }
@@ -1087,7 +1094,20 @@ pub fn rip_ctr_folder(
             archive.set_prefer_group(&previous);
         } else if let (Some(pcm), true) = (pcm, res.status == "ok" || res.status == "loop") {
             let total_layers = layer_count(archive, sound);
-            if total_layers > 1 {
+            if kind == "req" && total_layers > 1 {
+                // each draw of the request is its own file
+                for k in wanted_layers(total_layers, layers, sound.index) {
+                    let (variant_res, variant_pcm) = render_ctr_one(archive, sound, rate, false, Some(k));
+                    if let Some(variant_pcm) = variant_pcm.filter(|_| variant_res.status == "ok" || variant_res.status == "loop") {
+                        batch.write(&format!("{}_{}.wav", sanitize(&sound.name), k + 1), &ctr_archive::encode(&variant_pcm))?;
+                    }
+                    let name = format!("{} (draw {})", sound.name, k + 1);
+                    batch.row(manifest_row(&variant_res, &name, kind, &bank, volume), variant_res.status);
+                    files += 1;
+                    written += 1;
+                    batch.report(written, total_files, &variant_res);
+                }
+            } else if total_layers > 1 {
                 // a multi-channel file keeps every layer in channel order
                 if stream_mode == StreamMode::Single || stream_mode == StreamMode::Both {
                     batch.write(&format!("{}.wav", sanitize(&sound.name)), &ctr_archive::encode(&pcm))?;

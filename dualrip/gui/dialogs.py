@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 from .._core import parse_bank_map
-from .workers import BatchWorker, stream_layers as _stream_layers
+from .workers import BatchWorker, layer_label, stream_layers as _stream_layers
 
 RATES = ('32728', '44100', '48000') # presets, the combo box stays editable
 RATE_MIN, RATE_MAX = 8000, 192000
@@ -324,7 +324,7 @@ class ExportDialog(QDialog):
                         if s.index in sel:
                             only = (layers or {}).get(s.index)
                             if only:
-                                pairs = ', '.join(f'c{2 * k}-{2 * k + 1}' for k in sorted(only))
+                                pairs = ', '.join(layer_label(sdat, s, k) for k in sorted(only))
                                 self.log.appendPlainText(f'[{s.index:4d}] {s.name} ({pairs})')
                             else:
                                 self.log.appendPlainText(f'[{s.index:4d}] {s.name}')

@@ -53,7 +53,7 @@ from .._core import (
 from . import audio
 from .dialogs import ExportDialog, SettingsDialog, load_recent_files, load_settings, save_recent_files
 from .player import PlayerBar
-from .workers import DSE_RATE, CtrLiveWorker, CtrPreviewWorker, DseLiveWorker, DsePreviewWorker, LiveWorker, StrmPreviewWorker, stream_layers
+from .workers import DSE_RATE, CtrLiveWorker, CtrPreviewWorker, DseLiveWorker, DsePreviewWorker, LiveWorker, StrmPreviewWorker, layer_label, stream_layers
 
 CACHE_SIZE = 48
 CACHE_MAX_BYTES = 256 * 1024 * 1024
@@ -63,7 +63,29 @@ DSE_COLLECTION_TITLE = {'SEQ': 'Music sequence collection', 'SFX': 'Sound effect
 DSE_COLLECTION_NOUN = {'SEQ': 'sequences', 'SFX': 'effects', 'STRM': 'streams'}
 
 # noun per CSAR sound kind, used for sounds outside any sound set
-CTR_SOUND_NOUN = {'seq': 'sequence', 'wsd': 'wave', 'strm': 'stream'}
+CTR_SOUND_NOUN = {'seq': 'sequence', 'wsd': 'wave', 'strm': 'stream', 'req': 'request'}
+# loose 3ds folders: leftover key, table key prefix, tree title, table kind, table noun, entry noun and entry title
+CTR_LOOSE_FOLDERS = {
+    'STRM': ('STRQ/', 'Streams', 'Stream table (STRQ)', 'stream table', 'streams', 'Stream'),
+    'SREQ': ('SREQ/', 'Sound Effects (SREQ)', 'Sound request table (SREQ)', 'request table', 'requests', 'Sound effect'),
+    'SE': ('SNDB/', 'Banks (SNDB)', 'Wave bank (SNDB)', 'bank', 'waves', 'Wave'),
+}
+
+
+def loose_folder_kind(key):
+    """Returns the leftover key of the loose 3DS folder family a folder key belongs to, None for a CSAR sound set."""
+    return next((k for k, v in CTR_LOOSE_FOLDERS.items() if key == k or key.startswith(v[0])), None)
+
+
+def is_loose_folder(key):
+    """Returns whether a 3DS folder key holds loose streams, requests or waves rather than a CSAR sound set."""
+    return loose_folder_kind(key) is not None
+
+
+def counted(count, noun):
+    """Returns a count with its noun, singular for one."""
+    return f'{count} {noun[:-1] if count == 1 and noun.endswith("s") else noun}'
+
 
 def unused_suffix(count):
     """Returns the tree text suffix counting unused slots, empty when there are none."""
@@ -78,7 +100,7 @@ STATUSBAR_MSG_LEFT = 6
 RECENT_MAX = 8
 
 # nds kinds: 'sdat' | 'cat' | 'seqcat' | 'arc' | 'entry' | 'seq' | 'bank' | 'war'
-# 3ds kinds: 'csar' | 'carc' | 'centry' | 'cstrmlayer' | 'cstrmcat' | 'cbank' | 'cwarv'
+# 3ds kinds: 'csar' | 'carc' | 'centry' | 'cstrmlayer' | 'cstrmcat' | 'ctable' | 'cbank' | 'cwarv'
 ROLE_KIND = Qt.UserRole
 ROLE_ARC = Qt.UserRole + 1
 ROLE_INDEX = Qt.UserRole + 2
@@ -857,6 +879,28 @@ class MainWindow(QMainWindow):
                 self._item_index[(sdat_key, 'ctr', s.index, k)] = child
                 it.addChild(child)
 
+        def add_request(parent, folder, s):
+            """Adds a SREQ request under its table, with one child per draw when its program draws among weighted regions."""
+            info = arch.request_info(s)
+            bank = info[3] if info is not None else None
+            add_centry(parent, folder, s, '' if bank is None else f'bank {bank:03d}')
+            draws = info[5] if info is not None else []
+            if len(draws) < 2:
+                return
+            it = parent.child(parent.childCount() - 1)
+            for k, regions in enumerate(draws):
+                # a draw plays the weighted region it picks, along the regions that always play
+                picked = [name for _wave, name, weight in regions if weight] or [name for _wave, name, _weight in regions]
+                weight = sum(weight for _wave, _name, weight in regions)
+                child = QTreeWidgetItem([', '.join(picked), '', f'draw {k + 1}, weight {weight} of {info[4]}'])
+                child.setData(0, ROLE_KIND, 'cstrmlayer')
+                child.setData(0, ROLE_ARC, folder)
+                child.setData(0, ROLE_INDEX, s.index)
+                child.setData(0, ROLE_LAYER, k)
+                child.setData(0, ROLE_SDAT, sdat_key)
+                self._item_index[(sdat_key, 'ctr', s.index, k)] = child
+                it.addChild(child)
+
         def bank_info(s):
             """Returns the info text for the bank references of a CSEQ."""
             banks = [b for b in s.bank_ids if b != 0xFFFFFF]
@@ -868,7 +912,7 @@ class MainWindow(QMainWindow):
 
         def add_kind_category(title, kfilter):
             """Adds a category of one sound kind to the root and returns its set count."""
-            groups = [(folder, [s for s in members if s.kind == kfilter]) for folder, members in arch.folders.items() if folder != 'STRM']
+            groups = [(folder, [s for s in members if s.kind == kfilter]) for folder, members in arch.folders.items() if not is_loose_folder(folder)]
             groups = [(f, m) for f, m in groups if m]
             if not groups:
                 return 0
@@ -892,20 +936,54 @@ class MainWindow(QMainWindow):
         n_seq_sets = add_kind_category('Sequence Sounds (CSEQ)', 'sequence')
         n_wsd_sets = add_kind_category('Wave Sounds (CWSD)', 'wave')
 
-        streams = arch.folders.get('STRM', [])
-        if streams:
-            cat_strm = QTreeWidgetItem(['Streams (BCSTM)', '', f'{len(streams)}'])
-            cat_strm.setData(0, ROLE_KIND, 'cstrmcat')
-            cat_strm.setData(0, ROLE_ARC, 'STRM')
-            cat_strm.setData(0, ROLE_SDAT, sdat_key)
-            if not arch.has_csar:
-                # loose RomFS streams share one flat folder, sorted by directory and name
-                for s in sorted(streams, key=lambda x: (arch.stream_dir(x.index), x.name)):
-                    add_centry(cat_strm, 'STRM', s, arch.stream_dir(s.index).lstrip('/'))
+        loose_parts = []
+        for key, (prefix, title, table_kind, _table_noun, noun, _entry) in CTR_LOOSE_FOLDERS.items():
+            tables = [k for k in arch.folders if k.startswith(prefix)]
+            rest = arch.folders.get(key, [])
+            if not tables and not rest:
+                continue
+            keys = tables + ([key] if rest else [])
+            count = len({s.index for k in keys for s in arch.folders[k]})
+            formats = ', '.join(sorted({f for k in keys for f in arch.folder_format(k).split(', ') if f}))
+            short = table_kind.split()[-1].strip('()')
+            if key == 'SREQ':
+                loose_parts.append(f'{len(tables)} {short}, {count} requests')
+            elif tables:
+                loose_parts.append(f'{len(tables)} {short}, {count} {formats} {noun}')
             else:
-                for s in streams:
-                    add_centry(cat_strm, 'STRM', s)
-            root.addChild(cat_strm)
+                loose_parts.append(f'{count} {formats}')
+            if not tables:
+                cat_strm = QTreeWidgetItem([f'{title} ({formats})', '', f'{count}'])
+                cat_strm.setData(0, ROLE_KIND, 'cstrmcat')
+                cat_strm.setData(0, ROLE_ARC, key)
+                cat_strm.setData(0, ROLE_SDAT, sdat_key)
+                if not arch.has_csar:
+                    # loose streams share one flat folder, sorted by directory and name
+                    for s in sorted(rest, key=lambda x: (arch.stream_dir(x.index), x.name)):
+                        add_centry(cat_strm, key, s, arch.stream_dir(s.index).lstrip('/'))
+                else:
+                    for s in rest:
+                        add_centry(cat_strm, key, s)
+                root.addChild(cat_strm)
+                continue
+            # the game's tables group the sounds, each table a node like a sound set
+            cat = QTreeWidgetItem([title if '(' in title else f'{title} ({formats})', '', f'{len(tables)}'])
+            cat.setData(0, ROLE_KIND, 'cat')
+            cat.setData(0, ROLE_SDAT, sdat_key)
+            for k in keys:
+                members = arch.folders[k]
+                idx = arch.folder_ids.get(k)
+                node = QTreeWidgetItem([k[len(prefix):] if k != key else 'Ungrouped', '' if idx is None else f'{idx:03d}', counted(len(members), noun)])
+                node.setData(0, ROLE_KIND, 'ctable')
+                node.setData(0, ROLE_ARC, k)
+                node.setData(0, ROLE_SDAT, sdat_key)
+                for s in members:
+                    if key == 'SREQ':
+                        add_request(node, k, s)
+                    else:
+                        add_centry(node, k, s)
+                cat.addChild(node)
+            root.addChild(cat)
 
         def war_info(i):
             """Returns the wave count of a CWAR, or an empty string when unresolved."""
@@ -953,8 +1031,7 @@ class MainWindow(QMainWindow):
             parts.append(f'{n_seq_sets} CSEQ, {c["seq"]} entries')
         if n_wsd_sets:
             parts.append(f'{n_wsd_sets} CWSD, {c["wsd"]} entries')
-        if streams:
-            parts.append(f'{len(streams)} BCSTM')
+        parts.extend(loose_parts)
         if banks:
             parts.append(f'{len(banks)} CBNK')
         if wars:
@@ -1154,7 +1231,7 @@ class MainWindow(QMainWindow):
         return arch, sk, arch.sound(it.data(0, ROLE_INDEX))
 
     def _current_ctr_layer(self):
-        """Returns the stereo layer index of the current 3DS stream item, or None."""
+        """Returns the stereo layer of the current 3DS stream item or the draw of the current request, or None."""
         it = self.tree.currentItem()
         if it is None or it.data(0, ROLE_KIND) != 'cstrmlayer':
             return None
@@ -1243,17 +1320,25 @@ class MainWindow(QMainWindow):
             kl = arch.kind_label(sound)
             layer = self._current_ctr_layer()
             self.lbl_name.setText(sound.name)
-            self.lbl_kind.setText(KIND_TITLE[kl])
-            idx, setname = self._ctr_folder_parts(arch, it.data(0, ROLE_ARC))
+            key = it.data(0, ROLE_ARC)
+            family = loose_folder_kind(key)
+            if kl == 'req':
+                self.lbl_kind.setText(KIND_TITLE[kl])
+            elif family is not None:
+                # loose files name their own format
+                self.lbl_kind.setText(f'{CTR_LOOSE_FOLDERS[family][5]} ({arch.folder_format(key)})')
+            else:
+                self.lbl_kind.setText(KIND_TITLE[kl])
+            idx, setname = self._ctr_folder_parts(arch, key)
             folder = arch.stream_dir(sound.index).lstrip('/')
-            if folder:
-                where = f'{folder} [{sound.index}]'
-            elif idx is not None:
+            if idx is not None:
                 where = f'{idx:03d} {setname} [{sound.index}]'
+            elif folder:
+                where = f'{folder} [{sound.index}]'
             else:
                 where = f'{CTR_SOUND_NOUN[kl]} {sound.index}'
             if layer is not None:
-                where += f', c{2 * layer}-{2 * layer + 1}'
+                where += f', {layer_label(arch, sound, layer)}'
             self.lbl_where.setText(where)
             if kl == 'seq' and sound.bank_ids:
                 shown = ', '.join(self._ctr_bank_label(arch, b) for b in sound.bank_ids if b != 0xFFFFFF)
@@ -1261,6 +1346,19 @@ class MainWindow(QMainWindow):
                 shown_banks = [lambda p, b=b: self._fill_ctr_bank(p, arch, b) for b in sound.bank_ids if b != 0xFFFFFF]
             if kl == 'strm':
                 self.lbl_format.setText(self._stream_format_label(arch.stream_format(sound)))
+                if family == 'SE' and idx is not None:
+                    self.lbl_bank.setText(self._sndb_bank_label(arch, idx))
+                    shown_banks = [lambda p, b=idx: self._fill_sndb_bank(p, arch, b)]
+            if kl == 'req':
+                info = arch.request_info(sound)
+                bank = info[3] if info is not None else None
+                if bank is not None:
+                    self.lbl_bank.setText(self._sndb_bank_label(arch, bank))
+                    shown_banks = [lambda p, b=bank, r=info: self._fill_sndb_bank(p, arch, b, r)]
+                draws = info[5] if info is not None else []
+                waves = [r for r in (draws[layer or 0] if len(draws) > (layer or 0) else []) if r[0] is not None]
+                if waves:
+                    self.lbl_format.setText(self._stream_format_label(arch.stream_format(arch.sound(waves[0][0]))))
             if sound.volume is not None:
                 self.lbl_volume.setText(str(sound.volume))
             self._show_render(self._cache.get(self._ctr_cache_key(sk, sound, layer)))
@@ -1308,13 +1406,32 @@ class MainWindow(QMainWindow):
             self.lbl_where.setText(f'sound set {idx:03d}' if idx is not None else 'ungrouped')
             self.lbl_status.setText(it.text(2))
         elif kind == 'cstrmcat':
-            self.lbl_name.setText('Streams (BCSTM)')
-            self.lbl_kind.setText('Stream collection')
-            self.lbl_where.setText(f'{it.text(2)} streams')
+            _prefix, _title, collection, _table, noun = CTR_LOOSE_FOLDERS[it.data(0, ROLE_ARC)]
+            self.lbl_name.setText(it.text(0))
+            self.lbl_kind.setText(collection)
+            self.lbl_where.setText(f'{it.text(2)} {noun}')
             if sdat is not None:
                 sk = self._sdat_key_for(it)
                 lbl = self._sdats[sk][0] if sk in self._sdats else ''
-                self.lbl_status.setText(f'from {lbl}' if lbl else 'select to export all streams')
+                self.lbl_status.setText(f'from {lbl}' if lbl else f'select to export all {noun}')
+        elif kind == 'ctable':
+            arch = self._sdat_for(it)
+            key = it.data(0, ROLE_ARC)
+            family = loose_folder_kind(key)
+            _prefix, _title, table_kind, table_noun, _noun, _entry = CTR_LOOSE_FOLDERS[family]
+            idx = arch.folder_ids.get(key)
+            self.lbl_name.setText(it.text(0))
+            self.lbl_kind.setText(table_kind if idx is not None else 'Sound collection')
+            self.lbl_where.setText(f'{table_noun} {idx:03d}' if idx is not None else 'ungrouped')
+            self.lbl_format.setText(arch.folder_format(key))
+            self.lbl_status.setText(it.text(2))
+            if family == 'SE' and idx is not None:
+                self._fill_sndb_bank(self.info, arch, idx)
+            elif family == 'SREQ' and idx is not None:
+                numbers = self._request_table_banks(arch, key)
+                if numbers:
+                    self.lbl_bank.setText(', '.join(self._sndb_bank_label(arch, b) for b in numbers))
+                    shown_banks = [lambda p, b=b: self._fill_sndb_bank(p, arch, b) for b in numbers]
         elif kind == 'cbank':
             self._fill_ctr_bank(self.info, self._sdat_for(it), it.data(0, ROLE_INDEX))
         elif kind == 'cwarv':
@@ -1424,7 +1541,46 @@ class MainWindow(QMainWindow):
         idx = arch.folder_ids.get(key)
         if idx is None:
             return None, 'Ungrouped'
+        if is_loose_folder(key):
+            # a table folder is named after its table
+            return idx, key.split('/', 1)[1]
         return idx, (key.split('_', 1)[1] if '_' in key else key)
+
+    def _sndb_bank_label(self, arch, number):
+        """Returns the number and name of a SNDB bank."""
+        return f'{number:03d} {arch.sound_banks[number][0].rsplit("/", 1)[-1]}'
+
+    def _request_table_banks(self, arch, key):
+        """Returns the SNDB bank numbers a request table folder plays from, absent banks dropped."""
+        path = arch.folder_path(key)
+        for table_path, _count, banks in arch.request_tables:
+            if table_path == path:
+                return [number for _bank, number in banks if number is not None]
+        return []
+
+    def _fill_sndb_bank(self, panel, arch, number, request=None):
+        """Fills a panel with the SNDB details of a bank, and with the regions a request draws when one is given."""
+        if not 0 <= number < len(arch.sound_banks):
+            return False
+        path, programs, regions, waves = arch.sound_banks[number]
+        panel.set('name', path.rsplit('/', 1)[-1])
+        panel.set('kind', 'Wave bank (SNDB)')
+        panel.set('where', f'bank {number:03d}')
+        if request is None:
+            panel.set('bank', f'{counted(programs, "programs")}, {counted(regions, "regions")}, {counted(waves, "waves")}')
+            return True
+        rid, program, key, _bank, total, draws = request
+        text = f'request {rid}: program {program}, key {key}'
+        if not draws or not draws[0]:
+            text += ', no region answers'
+        elif len(draws) > 1:
+            text += f', {len(draws)} draws over {total}'
+        elif len(draws[0]) == 1:
+            text += f', wave {draws[0][0][1]}'
+        else:
+            text += f', {len(draws[0])} waves together'
+        panel.set('bank', text)
+        return True
 
     def _ctr_bank_label(self, arch, bank_id):
         """Returns the bank id with its CSAR name when one is known."""
@@ -1648,6 +1804,11 @@ class MainWindow(QMainWindow):
                 names = ', '.join(f'c{2 * k}-{2 * k + 1}' for k in range(layers))
                 self.statusBar().showMessage(f'{sound.name}: {layers} stereo layers ({names}), select one')
                 return
+        if archive.kind_label(sound) == 'req' and layer is None:
+            draws = archive.request_variants(sound)
+            if draws > 1:
+                self.statusBar().showMessage(f'{sound.name}: {draws} draws, select one')
+                return
         if archive.kind_label(sound) == 'seq' and not archive.may_use_driver():
             if self.player.loaded_key == key and audio.is_live():
                 audio.request_seek(0)
@@ -1666,7 +1827,7 @@ class MainWindow(QMainWindow):
             return
         self._cancel_preview()
         audio.unload()
-        label = sound.name if layer is None else f'{sound.name} c{2 * layer}-{2 * layer + 1}'
+        label = sound.name if layer is None else f'{sound.name} {layer_label(archive, sound, layer)}'
         self._show_render_progress(label)
         worker = CtrPreviewWorker(key, archive, sound, self.settings['rate'], layer)
         worker.done.connect(self._ctr_preview_done)
@@ -1776,7 +1937,8 @@ class MainWindow(QMainWindow):
             self._play(key, res)
             layer = key[5] if len(key) > 5 else None
             if layer is not None:
-                self.statusBar().showMessage(f'{res.name} c{2 * layer}-{2 * layer + 1}: {res.duration:.2f}s')
+                arch = self._sdats[key[1]][1]
+                self.statusBar().showMessage(f'{res.name} {layer_label(arch, arch.sound(key[3]), layer)}: {res.duration:.2f}s')
         else:
             self.player.clear()
             self.statusBar().showMessage(f'{res.name}: {res.status} ({res.error})' if res.error else '')
@@ -1873,7 +2035,7 @@ class MainWindow(QMainWindow):
                 }
             p = per_sdat[sk]
             kind = it.data(0, ROLE_KIND)
-            if kind == 'arc' or kind == 'cstrmcat' or kind == 'dseqcat':
+            if kind in ('arc', 'cstrmcat', 'ctable', 'dseqcat'):
                 p['whole'].add(it.data(0, ROLE_ARC))
             elif kind == 'carc':
                 arc = it.data(0, ROLE_ARC)

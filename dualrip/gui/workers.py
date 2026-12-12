@@ -52,6 +52,13 @@ class _ThreadWorker(QObject):
     def _run(self):
         raise NotImplementedError
 
+def layer_label(archive, sound, layer):
+    """Returns the label of one layer of a sound: its draw for a request, its channel pair for a stream."""
+    if archive.kind_label(sound) == 'req':
+        return f'draw {layer + 1}'
+    return f'c{2 * layer}-{2 * layer + 1}'
+
+
 def stream_layers(archive, sound):
     """Returns the stereo layers of a stream, one when its file cannot be read."""
     try:

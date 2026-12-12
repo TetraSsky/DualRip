@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use dualrip_core::ctr::archive::{CtrArchive as CoreArchive, Sound};
+use dualrip_core::ctr::sndtable::REQUEST_SOUND;
 use dualrip_core::open;
 
 use crate::{bytes, open_error, value_error};
@@ -176,6 +177,7 @@ impl CtrArchive {
         dict.set_item("seq", counts.seq)?;
         dict.set_item("wsd", counts.wsd)?;
         dict.set_item("strm", counts.strm)?;
+        dict.set_item("req", counts.req)?;
         Ok(dict.unbind())
     }
 
@@ -185,7 +187,7 @@ impl CtrArchive {
         reader.sound(index).map(|sound| CtrSound { inner: sound.clone() }).ok_or_else(|| PyValueError::new_err(format!("no sound {index}")))
     }
 
-    /// Returns seq, wsd or strm.
+    /// Returns seq, wsd, strm or req.
     fn kind_label(&self, sound: &CtrSound) -> &'static str {
         sound.inner.kind_label()
     }
@@ -196,7 +198,84 @@ impl CtrArchive {
         py.detach(|| reader.stream_layers(&sound.inner)).map_err(value_error)
     }
 
-    /// Returns the RomFS folder of a loose stream.
+    /// Returns the file formats of a folder's streams, BCSTM or MCA.
+    fn folder_format(&self, py: Python<'_>, key: &str) -> String {
+        self.read_lock(py).folder_format(key)
+    }
+
+    /// Returns the game path of a table folder, empty for other folders.
+    fn folder_path(&self, py: Python<'_>, key: &str) -> String {
+        self.read_lock(py).folder_paths.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Returns the SREQ tables as (path, sound request count, [(bank path, bank number or None)]).
+    #[getter]
+    #[allow(clippy::type_complexity)]
+    fn request_tables(&self, py: Python<'_>) -> Vec<(String, usize, Vec<(String, Option<usize>)>)> {
+        let reader = self.read_lock(py);
+        reader
+            .request_tables
+            .iter()
+            .zip(&reader.request_banks)
+            .map(|((path, table), numbers)| {
+                let sounds = table.requests.iter().filter(|request| request.kind == REQUEST_SOUND).count();
+                let banks = table.banks.iter().zip(numbers).map(|(bank, number)| (bank.replace('\\', "/"), *number)).collect();
+                (path.replace('\\', "/"), sounds, banks)
+            })
+            .collect()
+    }
+
+    /// Returns the SNDB banks by number as (path, programs, regions, distinct waves).
+    #[getter]
+    fn sound_banks(&self, py: Python<'_>) -> Vec<(String, usize, usize, usize)> {
+        self.read_lock(py)
+            .sound_banks
+            .iter()
+            .map(|(path, bank)| {
+                let mut waves = bank.waves();
+                waves.sort();
+                waves.dedup();
+                (path.replace('\\', "/"), bank.programs.len(), bank.regions.len(), waves.len())
+            })
+            .collect()
+    }
+
+    /// Returns (request id, program, key, bank number or None, draw total, draws) of a request, each draw its [(wave sound index or None, wave name, weight)].
+    #[allow(clippy::type_complexity)]
+    fn request_info(&self, py: Python<'_>, sound: &CtrSound) -> Option<(u16, u16, u8, Option<usize>, u32, Vec<Vec<(Option<usize>, String, u8)>>)> {
+        let reader = self.read_lock(py);
+        let (request, bank) = reader.request_of(&sound.inner)?;
+        let (draws, total) = match reader.request_regions(&sound.inner) {
+            Some((number, variants)) => {
+                let wave_bank = &reader.sound_banks[number].1;
+                let total = wave_bank.program(request.program).map_or(0, |program| program.draw_total);
+                let draws = variants
+                    .iter()
+                    .map(|regions| {
+                        regions
+                            .iter()
+                            .map(|&index| {
+                                let region = &wave_bank.regions[index];
+                                let wave = reader.region_wave(number, index).map(|wave| wave.index);
+                                let name = region.wave.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+                                (wave, name, region.weight)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                (draws, total)
+            }
+            None => (Vec::new(), 0),
+        };
+        Some((request.id, request.program, request.key, bank, total, draws))
+    }
+
+    /// Returns the number of draws of a request, one when it does not draw.
+    fn request_variants(&self, py: Python<'_>, sound: &CtrSound) -> usize {
+        self.read_lock(py).request_variants(&sound.inner)
+    }
+
+    /// Returns the folder of a loose stream, or of a wave inside its ARC container.
     fn stream_dir(&self, py: Python<'_>, index: usize) -> String {
         self.read_lock(py).stream_dir(index)
     }

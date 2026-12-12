@@ -431,6 +431,15 @@ impl RomFs {
         }
     }
 
+    /// Returns size bytes at an offset of one file of the tree, or Truncated when the range leaves the file.
+    pub fn read_range(&mut self, path: &str, offset: u64, size: usize) -> Result<Vec<u8>, Error> {
+        let entry = self.entries.get(&path.to_lowercase()).cloned().ok_or(Error::Truncated)?;
+        match entry {
+            Entry::File { offset: start, size: length, .. } if offset + size as u64 <= length => self.source.read_at(start + offset, size),
+            _ => Err(Error::Truncated),
+        }
+    }
+
     /// Returns the size of one file of the tree.
     pub fn file_size(&self, path: &str) -> Option<u64> {
         match self.entries.get(&path.to_lowercase()) {

@@ -4,6 +4,7 @@ pub mod bankmap;
 pub mod ctr;
 pub mod dse;
 pub mod export;
+pub mod inflate;
 pub mod lle;
 pub mod lle3ds;
 pub mod nds;

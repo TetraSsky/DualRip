@@ -1,12 +1,15 @@
 //! Opening of sound files and ROM containers, shared by the command line and the module bindings.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::ctr::archive::{CtrArchive, DriverSource};
+use crate::ctr::arcfile;
+use crate::ctr::archive::{table_key, CtrArchive, DriverSource, LooseContent};
 use crate::ctr::crypto::Boot9;
 use crate::ctr::csar::Csar;
 use crate::ctr::romrs::{OpenError as ImageError, RomFs};
+use crate::ctr::sndtable::{self, CurveSet, DirectionSet, RequestTable, WaveBank};
 use crate::dse::archive::{files_in_rom, Archive};
 use crate::dse::Error;
 use crate::lle::SoundProgram;
@@ -29,7 +32,7 @@ pub enum OpenError {
     Format(Error),
     /// The NDS ROM holds no SDAT file.
     NoSdat { path: PathBuf },
-    /// The 3DS ROM holds neither a CSAR archive nor a stream.
+    /// The 3DS ROM holds neither a CSAR archive nor a .bcstm or .mca stream.
     NoCtrSound { path: PathBuf },
 }
 
@@ -42,7 +45,7 @@ impl std::fmt::Display for OpenError {
             OpenError::Image(text) => f.write_str(text),
             OpenError::Format(error) => write!(f, "{error}"),
             OpenError::NoSdat { path } => write!(f, "No SDAT file found in {}", py_repr(path)),
-            OpenError::NoCtrSound { path } => write!(f, "No .bcsar archive or .bcstm stream found in {}", py_repr(path)),
+            OpenError::NoCtrSound { path } => write!(f, "No .bcsar archive or .bcstm/.mca stream found in {}", py_repr(path)),
         }
     }
 }
@@ -197,7 +200,111 @@ fn loose_groups(extdata: &Path) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// Returns every CSAR archive of a 3DS image, or one archive of loose streams when it has none.
+/// One sound table read from an ARC container or a loose file.
+enum Table {
+    Bank(WaveBank),
+    Streams(Vec<String>),
+    Requests(RequestTable),
+    Curves(CurveSet),
+    Directions(DirectionSet),
+}
+
+/// Returns the table a member or loose file holds, None for other types or when it cannot be parsed.
+fn parse_table(type_hash: u32, data: &[u8]) -> Option<Table> {
+    match type_hash {
+        arcfile::TYPE_SOUND_BANK => sndtable::wave_bank(data).ok().map(Table::Bank),
+        arcfile::TYPE_STREAM_REQUESTS => sndtable::stream_table(data).ok().map(Table::Streams),
+        arcfile::TYPE_SOUND_REQUESTS => sndtable::request_table(data).ok().map(Table::Requests),
+        arcfile::TYPE_CURVE_SET => sndtable::curve_set(data).ok().map(Table::Curves),
+        arcfile::TYPE_DIRECTION_SET => sndtable::direction_set(data).ok().map(Table::Directions),
+        _ => None,
+    }
+}
+
+/// Returns the type hash of a loose sound table file, by its extension.
+fn loose_table_type(path: &str) -> Option<u32> {
+    match path.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).as_deref() {
+        Some("sbk") => Some(arcfile::TYPE_SOUND_BANK),
+        Some("stq") => Some(arcfile::TYPE_STREAM_REQUESTS),
+        Some("srq") => Some(arcfile::TYPE_SOUND_REQUESTS),
+        _ => None,
+    }
+}
+
+/// Adds a parsed sound table to the content, once per type and path.
+fn add_table(content: &mut LooseContent, seen: &mut HashSet<(u32, String)>, type_hash: u32, path: &str, data: &[u8]) {
+    if !seen.insert((type_hash, table_key(path))) {
+        return;
+    }
+    match parse_table(type_hash, data) {
+        Some(Table::Bank(bank)) => content.banks.push((path.to_string(), bank)),
+        Some(Table::Streams(names)) => content.stream_tables.push((path.to_string(), names)),
+        Some(Table::Requests(table)) => content.request_tables.push((path.to_string(), table)),
+        // the game reads one global set of each
+        Some(Table::Curves(set)) => {
+            content.curves.get_or_insert(set);
+        }
+        Some(Table::Directions(set)) => {
+            content.directions.get_or_insert(set);
+        }
+        None => {}
+    }
+}
+
+/// Returns the loose streams, ARC-packed waves and sound tables of a RomFS, each path kept once from its first copy.
+fn loose_content(romfs: &mut RomFs, files: &[String]) -> LooseContent {
+    let mut content = LooseContent::default();
+    let mut wave_keys: HashSet<String> = HashSet::new();
+    let mut table_keys: HashSet<(u32, String)> = HashSet::new();
+    for container in files.iter().filter(|file| file.to_lowercase().ends_with(".arc")) {
+        let Ok(header) = romfs.read_range(container, 0, arcfile::HEADER_SIZE) else { continue };
+        let Ok(count) = arcfile::member_count(&header) else { continue };
+        let Ok(table) = romfs.read_range(container, 0, arcfile::HEADER_SIZE + count * arcfile::ENTRY_SIZE) else { continue };
+        let Ok(members) = arcfile::members(&table) else { continue };
+        for member in members {
+            match member.type_hash {
+                arcfile::TYPE_MADP_WAVE => {
+                    if wave_keys.insert(table_key(&member.name)) {
+                        content.waves.push((container.clone(), member));
+                    }
+                }
+                arcfile::TYPE_SOUND_BANK
+                | arcfile::TYPE_STREAM_REQUESTS
+                | arcfile::TYPE_SOUND_REQUESTS
+                | arcfile::TYPE_CURVE_SET
+                | arcfile::TYPE_DIRECTION_SET => {
+                    if table_keys.contains(&(member.type_hash, table_key(&member.name))) {
+                        continue;
+                    }
+                    let Ok(packed) = romfs.read_range(container, u64::from(member.offset), member.packed_size as usize) else { continue };
+                    let Ok(data) = arcfile::unpack(&member, &packed) else { continue };
+                    add_table(&mut content, &mut table_keys, member.type_hash, &member.name, &data);
+                }
+                _ => {}
+            }
+        }
+    }
+    for file in files {
+        if let Some(type_hash) = loose_table_type(file) {
+            if let Ok(data) = romfs.read_file(file) {
+                let path = file.trim_start_matches('/').rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_string();
+                add_table(&mut content, &mut table_keys, type_hash, &path, &data);
+            }
+        }
+    }
+    // a loose .mca with the path of a packed wave is a copy of that wave
+    content.streams = files
+        .iter()
+        .filter(|file| {
+            let lower = file.to_lowercase();
+            lower.ends_with(".bcstm") || (lower.ends_with(".mca") && !wave_keys.contains(&table_key(file)))
+        })
+        .cloned()
+        .collect();
+    content
+}
+
+/// Returns every CSAR archive of a 3DS image, or one archive of its loose streams, ARC-packed waves and sound tables when it has none.
 pub fn open_ctr_rom(path: &Path, boot9: Option<&Path>) -> Result<Vec<CtrArchive>, OpenError> {
     let name = file_name(path);
     let romfs = open_romfs(path, boot9)?;
@@ -206,11 +313,11 @@ pub fn open_ctr_rom(path: &Path, boot9: Option<&Path>) -> Result<Vec<CtrArchive>
     let csars = with_extension(".bcsar");
     let romfs = Arc::new(Mutex::new(romfs));
     if csars.is_empty() {
-        let streams = with_extension(".bcstm");
-        if streams.is_empty() {
+        let content = loose_content(&mut romfs.lock().unwrap(), &files);
+        if content.streams.is_empty() && content.waves.is_empty() {
             return Err(OpenError::NoCtrSound { path: path.to_path_buf() });
         }
-        return Ok(vec![CtrArchive::from_streams(name, streams, romfs)]);
+        return Ok(vec![CtrArchive::from_loose(name, content, romfs)]);
     }
     let groups: Vec<(String, Vec<u8>)> = with_extension(".bcgrp")
         .iter()

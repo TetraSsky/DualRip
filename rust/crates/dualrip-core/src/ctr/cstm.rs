@@ -184,9 +184,22 @@ pub fn decode_dsp_adpcm(raw: &[u8], coefs: &[i16; 16], hist1: i16, hist2: i16, c
     out
 }
 
-/// Decodes a CSTM file to its INFO block and one sample column per channel.
-pub fn decode(data: &[u8]) -> Result<(StreamInfo, Vec<Vec<i16>>), Error> {
-    let info = parse_info(data)?;
+/// Returns the stream info of a CSTM or MADP file, chosen by its magic.
+pub fn parse_stream(data: &[u8]) -> Result<StreamInfo, Error> {
+    if data.starts_with(b"MADP") {
+        crate::ctr::mca::parse_info(data)
+    } else {
+        parse_info(data)
+    }
+}
+
+/// Decodes a CSTM or MADP file to its stream info and one sample column per channel.
+pub fn decode_stream(data: &[u8]) -> Result<(StreamInfo, Vec<Vec<i16>>), Error> {
+    decode_blocks(data, parse_stream(data)?)
+}
+
+/// Decodes the interleaved blocks a stream info describes to one sample column per channel.
+fn decode_blocks(data: &[u8], info: StreamInfo) -> Result<(StreamInfo, Vec<Vec<i16>>), Error> {
     let channels = info.num_channels as usize;
     let mut out: Vec<Vec<i16>> = vec![Vec::new(); channels];
     if info.codec == CODEC_IMA_ADPCM {
@@ -284,7 +297,7 @@ mod tests {
     #[test]
     fn a_pcm16_stream_decodes_its_samples() {
         let data = sample_stream();
-        let (info, channels) = decode(&data).expect("decoded");
+        let (info, channels) = decode_stream(&data).expect("decoded");
         assert_eq!(info.codec, CODEC_PCM16);
         assert_eq!(info.num_channels, 1);
         assert_eq!(info.sample_rate, 32728);
