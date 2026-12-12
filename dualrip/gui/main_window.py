@@ -63,12 +63,15 @@ DSE_COLLECTION_TITLE = {'SEQ': 'Music sequence collection', 'SFX': 'Sound effect
 DSE_COLLECTION_NOUN = {'SEQ': 'sequences', 'SFX': 'effects', 'STRM': 'streams'}
 
 # noun per CSAR sound kind, used for sounds outside any sound set
-CTR_SOUND_NOUN = {'seq': 'sequence', 'wsd': 'wave', 'strm': 'stream', 'req': 'request'}
+CTR_SOUND_NOUN = {'seq': 'sequence', 'wsd': 'wave', 'strm': 'stream', 'req': 'request', 'evt': 'event', 'wem': 'wave'}
 # loose 3ds folders: leftover key, table key prefix, tree title, table kind, table noun, entry noun and entry title
 CTR_LOOSE_FOLDERS = {
     'STRM': ('STRQ/', 'Streams', 'Stream table (STRQ)', 'stream table', 'streams', 'Stream'),
     'SREQ': ('SREQ/', 'Sound Effects (SREQ)', 'Sound request table (SREQ)', 'request table', 'requests', 'Sound effect'),
     'SE': ('SNDB/', 'Banks (SNDB)', 'Wave bank (SNDB)', 'bank', 'waves', 'Wave'),
+    'WEVT': ('WEVT/', 'Events (Wwise)', 'Soundbank (BNK)', 'bank', 'events', 'Event'),
+    'WBNK': ('WBNK/', 'Banks (Wwise)', 'Soundbank (BNK)', 'bank', 'waves', 'Wave'),
+    'WPCK': ('WPCK/', 'Streams (Wwise)', 'File package (PCK)', 'package', 'streams', 'Stream'),
 }
 
 
@@ -901,6 +904,27 @@ class MainWindow(QMainWindow):
                 self._item_index[(sdat_key, 'ctr', s.index, k)] = child
                 it.addChild(child)
 
+        def add_event(parent, folder, s):
+            """Adds a Wwise event under its bank, with one child per variant when the game's variables or random picks change what it plays."""
+            info = arch.event_info(s)
+            actions = info[1] if info is not None else []
+            plays = [a for a in actions if a[0] == 'Play']
+            text = ', '.join(sorted({kind for _name, _target, kind, _delay in plays if kind})) or 'no play'
+            variants = info[2] if info is not None else 1
+            add_centry(parent, folder, s, text if variants < 2 else f'{text}, {variants} variants')
+            if variants < 2:
+                return
+            it = parent.child(parent.childCount() - 1)
+            for k in range(variants):
+                child = QTreeWidgetItem([f'variant {k + 1}', '', ''])
+                child.setData(0, ROLE_KIND, 'cstrmlayer')
+                child.setData(0, ROLE_ARC, folder)
+                child.setData(0, ROLE_INDEX, s.index)
+                child.setData(0, ROLE_LAYER, k)
+                child.setData(0, ROLE_SDAT, sdat_key)
+                self._item_index[(sdat_key, 'ctr', s.index, k)] = child
+                it.addChild(child)
+
         def bank_info(s):
             """Returns the info text for the bank references of a CSEQ."""
             banks = [b for b in s.bank_ids if b != 0xFFFFFF]
@@ -948,6 +972,8 @@ class MainWindow(QMainWindow):
             short = table_kind.split()[-1].strip('()')
             if key == 'SREQ':
                 loose_parts.append(f'{len(tables)} {short}, {count} requests')
+            elif key == 'WEVT':
+                loose_parts.append(f'{len(tables)} {short}, {count} events')
             elif tables:
                 loose_parts.append(f'{len(tables)} {short}, {count} {formats} {noun}')
             else:
@@ -980,6 +1006,8 @@ class MainWindow(QMainWindow):
                 for s in members:
                     if key == 'SREQ':
                         add_request(node, k, s)
+                    elif key == 'WEVT':
+                        add_event(node, k, s)
                     else:
                         add_centry(node, k, s)
                 cat.addChild(node)
@@ -1322,7 +1350,7 @@ class MainWindow(QMainWindow):
             self.lbl_name.setText(sound.name)
             key = it.data(0, ROLE_ARC)
             family = loose_folder_kind(key)
-            if kl == 'req':
+            if kl in ('req', 'evt'):
                 self.lbl_kind.setText(KIND_TITLE[kl])
             elif family is not None:
                 # loose files name their own format
@@ -1349,6 +1377,14 @@ class MainWindow(QMainWindow):
                 if family == 'SE' and idx is not None:
                     self.lbl_bank.setText(self._sndb_bank_label(arch, idx))
                     shown_banks = [lambda p, b=idx: self._fill_sndb_bank(p, arch, b)]
+            if kl == 'wem':
+                self.lbl_format.setText(self._stream_format_label(arch.stream_format(sound)))
+            if kl in ('evt', 'wem') and idx is not None and family in ('WEVT', 'WBNK'):
+                self.lbl_bank.setText(self._wwise_bank_label(key))
+                event = arch.event_info(sound) if kl == 'evt' else None
+                shown_banks = [lambda p, k=key, e=event: self._fill_wwise_bank(p, arch, k, e)]
+            if kl == 'evt':
+                self.lbl_format.setText('WEM')
             if kl == 'req':
                 info = arch.request_info(sound)
                 bank = info[3] if info is not None else None
@@ -1427,6 +1463,8 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText(it.text(2))
             if family == 'SE' and idx is not None:
                 self._fill_sndb_bank(self.info, arch, idx)
+            elif family in ('WEVT', 'WBNK') and idx is not None:
+                self._fill_wwise_bank(self.info, arch, key)
             elif family == 'SREQ' and idx is not None:
                 numbers = self._request_table_banks(arch, key)
                 if numbers:
@@ -1549,6 +1587,33 @@ class MainWindow(QMainWindow):
     def _sndb_bank_label(self, arch, number):
         """Returns the number and name of a SNDB bank."""
         return f'{number:03d} {arch.sound_banks[number][0].rsplit("/", 1)[-1]}'
+
+    def _wwise_bank_label(self, key):
+        """Returns the id of the Wwise soundbank a folder key names."""
+        return key.split('/', 1)[-1]
+
+    def _fill_wwise_bank(self, panel, arch, key, event=None):
+        """Fills a panel with a Wwise soundbank: its events and waves, and the actions of an event when one is given."""
+        bank = self._wwise_bank_label(key)
+        number = arch.folder_ids.get(key)
+        events = arch.folders.get(f'WEVT/{bank}', [])
+        waves = arch.folders.get(f'WBNK/{bank}', [])
+        panel.set('name', bank)
+        panel.set('kind', 'Soundbank (BNK)')
+        panel.set('where', f'bank {number:03d}' if number is not None else '-')
+        if event is None:
+            panel.set('bank', f'{counted(len(events), "events")}, {counted(len(waves), "waves")}')
+            return True
+        event_id, actions, variants = event
+        parts = []
+        for name, target, kind, delay in actions:
+            part = f'{name} {kind} {target}' if kind else name
+            parts.append(part + (f' after {delay:.0f} ms' if delay else ''))
+        text = f'event {event_id}: ' + '; '.join(parts)
+        if variants > 1:
+            text += f' ({variants} variants)'
+        panel.set('bank', text)
+        return True
 
     def _request_table_banks(self, arch, key):
         """Returns the SNDB bank numbers a request table folder plays from, absent banks dropped."""
@@ -1804,10 +1869,11 @@ class MainWindow(QMainWindow):
                 names = ', '.join(f'c{2 * k}-{2 * k + 1}' for k in range(layers))
                 self.statusBar().showMessage(f'{sound.name}: {layers} stereo layers ({names}), select one')
                 return
-        if archive.kind_label(sound) == 'req' and layer is None:
+        if archive.kind_label(sound) in ('req', 'evt') and layer is None:
             draws = archive.request_variants(sound)
             if draws > 1:
-                self.statusBar().showMessage(f'{sound.name}: {draws} draws, select one')
+                noun = 'draws' if archive.kind_label(sound) == 'req' else 'variants'
+                self.statusBar().showMessage(f'{sound.name}: {draws} {noun}, select one')
                 return
         if archive.kind_label(sound) == 'seq' and not archive.may_use_driver():
             if self.player.loaded_key == key and audio.is_live():

@@ -189,7 +189,7 @@ mod archive_tests {
     fn a_csar_archive_exposes_its_metadata() {
         let csar = Arc::new(Csar::parse(super::tests::sample_archive()).unwrap());
         let archive = CtrArchive::new("rom.3ds".to_string(), csar, &[]);
-        assert_eq!(archive.counts(), KindCounts { seq: 1, wsd: 0, strm: 0, req: 0 });
+        assert_eq!(archive.counts(), KindCounts { seq: 1, wsd: 0, strm: 0, req: 0, evt: 0, wem: 0 });
         let sound = archive.sound(0).expect("sound 0");
         assert_eq!(sound.name, "SEQ_A");
         assert_eq!(archive.sounds.len(), 1);

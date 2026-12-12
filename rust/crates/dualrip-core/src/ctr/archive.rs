@@ -20,6 +20,8 @@ use crate::ctr::sndtable::{CurveSet, DirectionSet, Request, RequestTable, WaveBa
 use crate::ctr::sound::{build_group_variants, SoundContext, Variant};
 use crate::dse::Error;
 use crate::export::Pcm;
+use crate::wwise::engine::MediaRef;
+use crate::wwise::set::WwiseSet;
 
 /// Terminator byte of a sequence body.
 const CSEQ_FIN: u8 = 0xFF;
@@ -41,6 +43,17 @@ pub struct Sound {
     pub member: Option<Member>,
     /// Table and position of a SREQ request.
     pub request: Option<RequestRef>,
+    /// The Wwise event or media file a Wwise sound plays.
+    pub wwise: Option<WwiseItem>,
+}
+
+/// What a Wwise sound plays: an event of the project or one media file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WwiseItem {
+    /// An event, by id.
+    Event(u32),
+    /// A media file, by id and location.
+    Media(u32, MediaRef),
 }
 
 /// Where a request sound lives: its SREQ table and its position in that table.
@@ -59,6 +72,8 @@ impl Sound {
             "sequence" => "seq",
             "stream" => "strm",
             "request" => "req",
+            "event" => "evt",
+            "wem" => "wem",
             _ => "wsd",
         }
     }
@@ -103,6 +118,8 @@ pub struct KindCounts {
     pub wsd: usize,
     pub strm: usize,
     pub req: usize,
+    pub evt: usize,
+    pub wem: usize,
 }
 
 /// Codec, channel count and native rate of a stream.
@@ -194,6 +211,8 @@ pub struct CtrArchive {
     pub curves: Option<CurveSet>,
     /// The SDST direction curves of a loose archive.
     pub directions: Option<DirectionSet>,
+    /// The Wwise banks and package of an image whose sound is Wwise.
+    pub wwise: Option<Arc<WwiseSet>>,
     /// Every group, from the archive then loose.
     groups: Vec<Variant>,
     files: Option<crate::lle3ds::SoundFiles>,
@@ -238,6 +257,7 @@ impl CtrArchive {
             wave_sounds: HashMap::new(),
             curves: None,
             directions: None,
+            wwise: None,
             groups,
             files: None,
             variants,
@@ -283,6 +303,7 @@ impl CtrArchive {
                     stream_path: Some(path),
                     member,
                     request: None,
+                    wwise: None,
                 });
             }
             ranges.push(first..sounds.len());
@@ -356,6 +377,7 @@ impl CtrArchive {
                     stream_path: None,
                     member: None,
                     request: Some(RequestRef { table: table_index, position }),
+                    wwise: None,
                 };
                 sounds.push(sound.clone());
                 members.push(sound);
@@ -383,11 +405,124 @@ impl CtrArchive {
             wave_sounds: by_key,
             curves: content.curves,
             directions: content.directions,
+            wwise: None,
             groups: Vec::new(),
             files: None,
             variants: HashMap::new(),
             learnt: false,
         }
+    }
+
+    /// Returns an archive of a Wwise image: the events of each bank, the media each bank holds and the package's streams.
+    pub fn from_wwise(label: String, set: WwiseSet, romfs: Arc<Mutex<crate::ctr::romrs::RomFs>>) -> CtrArchive {
+        let mut sounds = Vec::new();
+        let mut folders = Vec::new();
+        let mut folder_paths = HashMap::new();
+        let sound = |index: usize, name: String, kind: &'static str, bank: Option<usize>, item: WwiseItem| Sound {
+            index,
+            name,
+            kind,
+            file_id: index as u32,
+            player_id: 0,
+            volume: None,
+            bank_ids: bank.map(|bank| vec![bank as u32]).unwrap_or_default(),
+            start_offset: 0,
+            channel_prio: 0,
+            wsd_index: 0,
+            stream_path: None,
+            member: None,
+            request: None,
+            wwise: Some(item),
+        };
+        let project = &set.project;
+        // banks in id order, their index the bank number shown
+        let mut order: Vec<usize> = (0..project.banks.len()).collect();
+        order.sort_by_key(|&bank| project.banks[bank].id);
+        for (number, &bank) in order.iter().enumerate() {
+            let id = project.banks[bank].id;
+            let events: Vec<u32> = project.events_of(bank).into_iter().filter(|event| project.plays_anything(*event)).collect();
+            if !events.is_empty() {
+                let key = format!("WEVT/{id}");
+                let mut members = Vec::new();
+                for event in events {
+                    let entry = sound(sounds.len(), event.to_string(), "event", Some(number), WwiseItem::Event(event));
+                    sounds.push(entry.clone());
+                    members.push(entry);
+                }
+                folder_paths.insert(key.clone(), set.bank_paths[bank].clone());
+                folders.push(Folder { key, folder_id: Some(number), sounds: members });
+            }
+        }
+        for (number, &bank) in order.iter().enumerate() {
+            let id = project.banks[bank].id;
+            if project.banks[bank].media.is_empty() {
+                continue;
+            }
+            let key = format!("WBNK/{id}");
+            let mut members = Vec::new();
+            for position in 0..project.banks[bank].media.len() {
+                let Some(media) = set.bank_media(bank, position) else { continue };
+                let media_id = project.banks[bank].media[position].id;
+                let entry = sound(sounds.len(), media_id.to_string(), "wem", Some(number), WwiseItem::Media(media_id, media));
+                sounds.push(entry.clone());
+                members.push(entry);
+            }
+            folder_paths.insert(key.clone(), set.bank_paths[bank].clone());
+            folders.push(Folder { key, folder_id: Some(number), sounds: members });
+        }
+        if let Some(path) = &set.package_path {
+            let mut streams: Vec<(u32, u64, u32)> = set.streams.iter().map(|(id, (offset, size))| (*id, *offset, *size)).collect();
+            streams.sort_unstable();
+            let name = path.rsplit('/').next().unwrap_or(path).rsplit_once('.').map_or(path.as_str(), |(stem, _)| stem).to_string();
+            let key = format!("WPCK/{name}");
+            let mut members = Vec::new();
+            for (id, offset, size) in streams {
+                let entry = sound(sounds.len(), id.to_string(), "wem", None, WwiseItem::Media(id, MediaRef::Stream { offset, size }));
+                sounds.push(entry.clone());
+                members.push(entry);
+            }
+            folder_paths.insert(key.clone(), path.clone());
+            folders.push(Folder { key, folder_id: Some(0), sounds: members });
+        }
+        CtrArchive {
+            label,
+            csar: None,
+            ctx: None,
+            folders,
+            sounds,
+            banks: Vec::new(),
+            wars: Vec::new(),
+            source: String::new(),
+            unapplied: HashMap::new(),
+            romfs: Some(romfs),
+            csar_dir: String::new(),
+            driver: None,
+            folder_paths,
+            request_tables: Vec::new(),
+            sound_banks: Vec::new(),
+            request_banks: Vec::new(),
+            wave_sounds: HashMap::new(),
+            curves: None,
+            directions: None,
+            wwise: Some(Arc::new(set)),
+            groups: Vec::new(),
+            files: None,
+            variants: HashMap::new(),
+            learnt: false,
+        }
+    }
+
+    /// Returns the bytes of a range of an image file.
+    fn read_range(&self, path: &str, offset: u64, size: usize) -> Result<Vec<u8>, Error> {
+        let romfs = self.romfs.as_ref().ok_or(Error::Truncated)?;
+        romfs.lock().unwrap().read_range(path, offset, size)
+    }
+
+    /// Returns the bytes of a Wwise media sound.
+    fn wwise_media(&self, sound: &Sound) -> Result<Vec<u8>, Error> {
+        let (Some(set), Some(WwiseItem::Media(_, media))) = (&self.wwise, sound.wwise) else { return Err(Error::Truncated) };
+        let (path, offset, size) = set.locate(&media).ok_or(Error::Truncated)?;
+        self.read_range(path, offset, size)
     }
 
     /// Returns a copy that reads metadata and streams while this one renders, without the driver.
@@ -412,6 +547,7 @@ impl CtrArchive {
             wave_sounds: self.wave_sounds.clone(),
             curves: self.curves.clone(),
             directions: self.directions.clone(),
+            wwise: self.wwise.clone(),
             groups: Vec::new(),
             files: None,
             variants: self.variants.clone(),
@@ -468,6 +604,9 @@ impl CtrArchive {
 
     /// Returns the number of draws a request sound has, one when it does not draw.
     pub fn request_variants(&self, sound: &Sound) -> usize {
+        if let (Some(set), Some(WwiseItem::Event(event))) = (&self.wwise, sound.wwise) {
+            return set.project.variants(event);
+        }
         self.request_regions(sound).map_or(1, |(_, variants)| variants.len().max(1))
     }
 
@@ -497,6 +636,8 @@ impl CtrArchive {
                 "seq" => counts.seq += 1,
                 "strm" => counts.strm += 1,
                 "req" => counts.req += 1,
+                "evt" => counts.evt += 1,
+                "wem" => counts.wem += 1,
                 _ => counts.wsd += 1,
             }
         }
@@ -527,6 +668,7 @@ impl CtrArchive {
             .sounds
             .iter()
             .map(|sound| match (&sound.member, &sound.stream_path) {
+                _ if sound.wwise.is_some() => "WEM".to_string(),
                 (Some(_), _) => "MCA".to_string(),
                 (None, None) if sound.request.is_some() => "MCA".to_string(),
                 (None, Some(path)) => path.rsplit_once('.').map(|(_, ext)| ext.to_uppercase()).unwrap_or_default(),
@@ -540,6 +682,10 @@ impl CtrArchive {
 
     /// Returns the codec, channel count and native rate of a stream, None when it cannot be read.
     pub fn stream_format(&self, sound: &Sound) -> Option<StreamFormat> {
+        if sound.kind == "wem" {
+            let wem = crate::wwise::wem::Wem::parse(&self.wwise_media(sound).ok()?).ok()?;
+            return Some(StreamFormat { codec: "DSP-ADPCM".to_string(), channels: wem.channels.len() as u8, sample_rate: wem.rate });
+        }
         let info = cstm::parse_stream(&self.stream_bytes(sound).ok()?).ok()?;
         let codec = match info.codec {
             0 => "PCM8".to_string(),
@@ -708,6 +854,18 @@ impl CtrArchive {
                 };
                 Ok(Rendered { native_rate: info.sample_rate, channels, loop_points })
             }
+            "evt" => {
+                let (Some(set), Some(WwiseItem::Event(event))) = (self.wwise.clone(), sound.wwise) else { return Err(Error::Truncated) };
+                let mut read = |path: &str, offset: u64, size: usize| self.read_range(path, offset, size);
+                let mixed = set.render_event(event, layer.unwrap_or(0), &mut read)?;
+                Ok(Rendered { native_rate: crate::wwise::mix::OUTPUT_RATE, channels: vec![mixed.left, mixed.right], loop_points: mixed.loop_points })
+            }
+            "wem" => {
+                let data = self.wwise_media(sound)?;
+                let wem = crate::wwise::wem::Wem::parse(&data)?;
+                let Some(WwiseItem::Media(_, media)) = sound.wwise else { return Err(Error::Truncated) };
+                Ok(Rendered { native_rate: wem.rate, channels: wem.decode(&data, media.layout()), loop_points: None })
+            }
             "req" => {
                 let place = sound.request.ok_or(Error::Truncated)?;
                 let table = &self.request_tables.get(place.table).ok_or(Error::Truncated)?.1;
@@ -854,6 +1012,7 @@ pub fn sounds(csar: &Csar) -> Vec<Sound> {
             stream_path: None,
             member: None,
             request: None,
+            wwise: None,
         })
         .collect()
 }
@@ -1026,6 +1185,7 @@ mod tests {
             stream_path: None,
             member: None,
             request: None,
+            wwise: None,
         };
         assert_eq!(sound.bank_cell(), "4, 9");
         assert_eq!(sound.kind_label(), "seq");

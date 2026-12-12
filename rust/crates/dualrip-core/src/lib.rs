@@ -14,6 +14,7 @@ pub mod pytext;
 pub mod sdat;
 pub mod sha256;
 pub mod wav;
+pub mod wwise;
 
 #[cfg(test)]
 mod tests {

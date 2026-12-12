@@ -56,6 +56,8 @@ def layer_label(archive, sound, layer):
     """Returns the label of one layer of a sound: its draw for a request, its channel pair for a stream."""
     if archive.kind_label(sound) == 'req':
         return f'draw {layer + 1}'
+    if archive.kind_label(sound) == 'evt':
+        return f'variant {layer + 1}'
     return f'c{2 * layer}-{2 * layer + 1}'
 
 

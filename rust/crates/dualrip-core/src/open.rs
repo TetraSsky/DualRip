@@ -304,6 +304,27 @@ fn loose_content(romfs: &mut RomFs, files: &[String]) -> LooseContent {
     content
 }
 
+/// Returns the Wwise banks and package of an image, None when it holds no Wwise bank.
+fn wwise_set(romfs: &mut RomFs, files: &[String]) -> Option<crate::wwise::set::WwiseSet> {
+    let mut banks = Vec::new();
+    for file in files.iter().filter(|file| file.to_lowercase().ends_with(".bnk")) {
+        let Ok(data) = romfs.read_file(file) else { continue };
+        if let Ok(bank) = crate::wwise::bank::Bank::parse(&data) {
+            banks.push((file.clone(), bank));
+        }
+    }
+    if banks.is_empty() {
+        return None;
+    }
+    let package = files.iter().filter(|file| file.to_lowercase().ends_with(".pck")).find_map(|file| {
+        let head = romfs.read_range(file, 0, 8).ok()?;
+        let size = crate::wwise::pck::Package::header_size(&head).ok()?;
+        let header = romfs.read_range(file, 0, size).ok()?;
+        Some((file.clone(), crate::wwise::pck::Package::parse(&header).ok()?))
+    });
+    Some(crate::wwise::set::WwiseSet::new(banks, package))
+}
+
 /// Returns every CSAR archive of a 3DS image, or one archive of its loose streams, ARC-packed waves and sound tables when it has none.
 pub fn open_ctr_rom(path: &Path, boot9: Option<&Path>) -> Result<Vec<CtrArchive>, OpenError> {
     let name = file_name(path);
@@ -313,6 +334,10 @@ pub fn open_ctr_rom(path: &Path, boot9: Option<&Path>) -> Result<Vec<CtrArchive>
     let csars = with_extension(".bcsar");
     let romfs = Arc::new(Mutex::new(romfs));
     if csars.is_empty() {
+        let set = wwise_set(&mut romfs.lock().unwrap(), &files);
+        if let Some(set) = set {
+            return Ok(vec![CtrArchive::from_wwise(name, set, romfs)]);
+        }
         let content = loose_content(&mut romfs.lock().unwrap(), &files);
         if content.streams.is_empty() && content.waves.is_empty() {
             return Err(OpenError::NoCtrSound { path: path.to_path_buf() });

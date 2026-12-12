@@ -54,7 +54,7 @@ fn tdiv(a: i64, b: i64) -> i64 {
 }
 
 /// Returns the output stage of v: a table lookup inside the 16-bit range, and a soft limiter outside it.
-fn limit(v: i64) -> i64 {
+pub(crate) fn limit(v: i64) -> i64 {
     if (-32768..=32767).contains(&v) {
         let k = (v + 32768) as usize * 2;
         return i64::from(i16::from_le_bytes([LIMITER[k], LIMITER[k + 1]]));

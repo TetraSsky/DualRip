@@ -1005,7 +1005,7 @@ pub fn rip_streams(
 fn layer_count(archive: &CtrArchive, sound: &CtrSound) -> usize {
     match sound.kind_label() {
         "strm" => archive.stream_layers(sound).unwrap_or(1),
-        "req" => archive.request_variants(sound),
+        "req" | "evt" => archive.request_variants(sound),
         _ => 1,
     }
 }
@@ -1013,8 +1013,8 @@ fn layer_count(archive: &CtrArchive, sound: &CtrSound) -> usize {
 /// Returns the number of files a sound produces in the chosen stream mode.
 fn stream_files(archive: &CtrArchive, sound: &CtrSound, layers: Option<&HashMap<usize, BTreeSet<usize>>>, mode: StreamMode) -> usize {
     let n = layer_count(archive, sound);
-    if sound.kind_label() == "req" {
-        // a request writes one file per draw, whatever the stream mode
+    if matches!(sound.kind_label(), "req" | "evt") {
+        // a request writes one file per draw and an event one per variant, whatever the stream mode
         return match layers.and_then(|wanted| wanted.get(&sound.index)) {
             Some(wanted) if !wanted.is_empty() => wanted.len(),
             _ => n,
@@ -1094,14 +1094,15 @@ pub fn rip_ctr_folder(
             archive.set_prefer_group(&previous);
         } else if let (Some(pcm), true) = (pcm, res.status == "ok" || res.status == "loop") {
             let total_layers = layer_count(archive, sound);
-            if kind == "req" && total_layers > 1 {
+            if matches!(kind, "req" | "evt") && total_layers > 1 {
                 // each draw of the request is its own file
                 for k in wanted_layers(total_layers, layers, sound.index) {
                     let (variant_res, variant_pcm) = render_ctr_one(archive, sound, rate, false, Some(k));
                     if let Some(variant_pcm) = variant_pcm.filter(|_| variant_res.status == "ok" || variant_res.status == "loop") {
                         batch.write(&format!("{}_{}.wav", sanitize(&sound.name), k + 1), &ctr_archive::encode(&variant_pcm))?;
                     }
-                    let name = format!("{} (draw {})", sound.name, k + 1);
+                    let word = if kind == "evt" { "variant" } else { "draw" };
+                    let name = format!("{} ({word} {})", sound.name, k + 1);
                     batch.row(manifest_row(&variant_res, &name, kind, &bank, volume), variant_res.status);
                     files += 1;
                     written += 1;
