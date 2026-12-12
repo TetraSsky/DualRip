@@ -392,6 +392,18 @@ pub fn open_dse_rom(path: &Path) -> Result<Archive, OpenError> {
     Ok(archive)
 }
 
+/// Returns the SDFD archive of a NDS ROM: the first file holding SDFD sound data, played by the ROM's own ARM7 driver.
+pub fn open_sdfd_rom(path: &Path) -> Result<crate::sdfd::archive::SdfdArchive, OpenError> {
+    let image = read(path)?;
+    let rom = parse_rom(&image)?;
+    let data = (0..rom.len())
+        .map(|index| rom.file(index))
+        .find(|data| data.starts_with(crate::sdfd::MAGIC))
+        .ok_or_else(|| OpenError::Format(Error::Text("no SDFD sound data".into())))?;
+    let sections = crate::lle::image::arm7_sections(&image);
+    crate::sdfd::archive::SdfdArchive::new(file_name(path), data.to_vec(), sections).map_err(OpenError::Format)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

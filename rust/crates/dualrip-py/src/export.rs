@@ -14,6 +14,7 @@ use dualrip_core::export::{self, RenderResult as CoreResult, Summary};
 use crate::ctr::{CtrArchive, CtrSound};
 use crate::dse::{DseArchive, DseEntry};
 use crate::sdat::{BankResolver, SdatFile, SeqArc, SeqEntry};
+use crate::sdfd::{SdfdArchive, SdfdSound};
 use crate::stereo_array;
 
 /// Outcome of one rendered sound, with its audio when kept.
@@ -226,6 +227,22 @@ fn render_dse_one(py: Python<'_>, archive: &DseArchive, entry: &DseEntry, rate: 
     result(py, res)
 }
 
+/// Renders one variant of an SDFD sound with the ROM's own driver.
+#[pyfunction]
+#[pyo3(signature = (archive, sound, rate, variant=0, keep_audio=true))]
+fn render_sdfd_one(py: Python<'_>, archive: &SdfdArchive, sound: &SdfdSound, rate: f64, variant: usize, keep_audio: bool) -> PyResult<RenderResult> {
+    let (res, _pcm) = py.detach(|| export::render_sdfd_one(&archive.inner, sound.sound(), variant, rate, keep_audio));
+    result(py, res)
+}
+
+/// Decodes one sample of an SDFD block at its own rate.
+#[pyfunction]
+#[pyo3(signature = (archive, block, offset, keep_audio=true))]
+fn render_sdfd_sample(py: Python<'_>, archive: &SdfdArchive, block: usize, offset: usize, keep_audio: bool) -> PyResult<RenderResult> {
+    let res = py.detach(|| export::render_sdfd_sample(&archive.inner, block, offset, keep_audio));
+    result(py, res)
+}
+
 /// Exports the given standalone sequences to the SSEQ folder.
 #[pyfunction]
 #[pyo3(signature = (sdat, seq_ids, out_root, rate=44100.0, override_map=None, progress=None, should_cancel=None))]
@@ -336,6 +353,27 @@ fn rip_dse_folder(
     })
 }
 
+/// Exports one folder of SDFD sound data, one WAV per variant, the wanted variants of each sound only when given.
+#[pyfunction]
+#[pyo3(signature = (archive, folder, out_root, rate=44100.0, only=None, variants=None, progress=None, should_cancel=None))]
+#[allow(clippy::too_many_arguments)]
+fn rip_sdfd_folder(
+    py: Python<'_>,
+    archive: &SdfdArchive,
+    folder: &str,
+    out_root: PathBuf,
+    rate: f64,
+    only: Option<BTreeSet<usize>>,
+    variants: Option<HashMap<usize, BTreeSet<usize>>>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    run_batch(py, progress, should_cancel, |report, cancel| {
+        export::rip_sdfd_folder(&archive.inner, folder, &out_root, rate, only.as_deref(), variants.as_ref(), report, cancel)
+    })
+}
+
 /// Registers the export classes and functions on the module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RenderResult>()?;
@@ -343,6 +381,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(render_strm_one, m)?)?;
     m.add_function(wrap_pyfunction!(render_ctr_one, m)?)?;
     m.add_function(wrap_pyfunction!(render_dse_one, m)?)?;
+    m.add_function(wrap_pyfunction!(render_sdfd_one, m)?)?;
+    m.add_function(wrap_pyfunction!(render_sdfd_sample, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_sdfd_folder, m)?)?;
     m.add_function(wrap_pyfunction!(rip_sequences, m)?)?;
     m.add_function(wrap_pyfunction!(rip_archive, m)?)?;
     m.add_function(wrap_pyfunction!(rip_streams, m)?)?;

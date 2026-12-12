@@ -542,6 +542,105 @@ impl Project {
             .collect()
     }
 
+    /// Returns what one variant of an event chooses: the switch and state values, container children and sub-tracks it plays.
+    pub fn variant_label(&self, event: u32, variant: usize) -> String {
+        let actions = self.actions(event);
+        let mut no_media = |_: &MediaRef| -> Result<MediaInfo, Error> { Err(Error::Truncated) };
+        let mut context = Context { fixed: HashMap::new(), voices: Vec::new(), horizon: 0.0, info: &mut no_media };
+        let mut parts: Vec<String> = Vec::new();
+        for (position, action) in actions.iter().enumerate() {
+            if action.class() == crate::wwise::bank::ACTION_PLAY {
+                context.fixed = Self::values_before(&actions, position);
+                self.choices(action.target, variant, &context, 0, &mut parts);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        parts.retain(|part| seen.insert(part.clone()));
+        parts.join("; ")
+    }
+
+    /// Appends the choices a variant makes under a node, following the planner's picks.
+    fn choices(&self, id: u32, variant: usize, context: &Context, depth: usize, out: &mut Vec<String>) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let shared = |child: u32| {
+            let count = self.node_variants(child, &context.fixed, depth + 1);
+            if variant < count {
+                variant
+            } else {
+                0
+            }
+        };
+        match self.object(id) {
+            Some(Object::RandomSequence(node)) if !node.continuous && node.playlist.len() > 1 => {
+                let (child, inner) = self.pick(node.playlist.iter().map(|(child, _)| *child), variant, context, depth);
+                if let Some(child) = child {
+                    out.push(format!("{} {id}: {child}", if node.mode == 1 { "sequence" } else { "random" }));
+                    self.choices(child, inner, context, depth + 1, out);
+                }
+            }
+            Some(Object::RandomSequence(node)) => {
+                for (child, _) in &node.playlist {
+                    self.choices(*child, shared(*child), context, depth + 1, out);
+                }
+            }
+            Some(Object::Switch(node)) => {
+                let branches = self.switch_branches(node.group, node.default, &node.switches, context);
+                let (chosen, inner) = self.pick_branch(&branches, variant, context, depth);
+                if let Some(ids) = chosen {
+                    if let Some((value, _)) = branches.iter().find(|(_, candidate)| std::ptr::eq(*candidate, ids)) {
+                        out.push(format!("{} {} = {value}", if node.group_type == 1 { "state" } else { "switch" }, node.group));
+                    }
+                    for child in ids {
+                        let count = self.node_variants(*child, &context.fixed, depth + 1);
+                        self.choices(*child, if inner < count { inner } else { 0 }, context, depth + 1, out);
+                    }
+                }
+            }
+            Some(Object::Layer { children, .. }) => {
+                for child in children {
+                    self.choices(*child, shared(*child), context, depth + 1, out);
+                }
+            }
+            Some(Object::MusicSwitch(node)) => {
+                let mut ordered: Vec<(u32, u32)> = node.assocs.clone();
+                if let Some(value) = context.fixed.get(&node.group) {
+                    ordered.retain(|(key, _)| key == value);
+                } else {
+                    ordered.retain(|(_, child)| self.plays(*child));
+                    ordered.sort_by_key(|(key, _)| *key != node.default);
+                }
+                let (child, inner) = self.pick(ordered.iter().map(|(_, child)| *child), variant, context, depth);
+                if let Some(child) = child {
+                    if let Some((value, _)) = ordered.iter().find(|(_, candidate)| *candidate == child) {
+                        out.push(format!("{} {} = {value}", if node.group_type == 1 { "state" } else { "switch" }, node.group));
+                    }
+                    self.choices(child, inner, context, depth + 1, out);
+                }
+            }
+            Some(Object::Playlist(node)) => {
+                // a step group starts where the game's previous call left it
+                for item in node.items.iter().filter(|item| matches!(item.mode, 1 | 3) && item.children > 1) {
+                    let first = if variant < item.children as usize { variant } else { 0 };
+                    out.push(format!("playlist {id}: step group {} from child {}", item.id, first + 1));
+                }
+                for item in node.items.iter().filter(|item| item.segment != 0) {
+                    self.choices(item.segment, shared(item.segment), context, depth + 1, out);
+                }
+            }
+            Some(Object::Segment(node)) => {
+                for child in &node.music.children {
+                    self.choices(*child, shared(*child), context, depth + 1, out);
+                }
+            }
+            Some(Object::Track(node)) if node.mode != 0 && node.subtracks > 1 => {
+                out.push(format!("track {id}: sub-track {}", if variant < node.subtracks as usize { variant } else { 0 } + 1));
+            }
+            _ => {}
+        }
+    }
+
     /// Returns whether an event runs a Play action.
     pub fn plays_anything(&self, event: u32) -> bool {
         self.actions(event).iter().any(|action| action.class() == crate::wwise::bank::ACTION_PLAY)

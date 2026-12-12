@@ -21,17 +21,17 @@ const VRAM_SIZE: u32 = 0x0004_0000;
 /// Base of the sound channel registers.
 pub const SOUND_REGS: u32 = 0x0400_0400;
 /// Return address that ends a driver call.
-const RET: u32 = 0x0F00_0000;
+pub(crate) const RET: u32 = 0x0F00_0000;
 /// Return address of a sequence draw.
 const DRAWN: u32 = RET + 0x10;
 /// Initial stack pointer of a driver call.
-const STACK_TOP: u32 = 0x0380_FF00;
+pub(crate) const STACK_TOP: u32 = 0x0380_FF00;
 /// Base of the sequence and bank data area.
 pub const DATA: u32 = 0x0220_0000;
 /// Base of the shared work area.
 pub const SHARED: u32 = 0x0218_0000;
 /// Instruction budget of one driver call.
-const BUDGET: u64 = 5_000_000;
+pub(crate) const BUDGET: u64 = 5_000_000;
 /// Page table entry of an unallocated page.
 const NO_PAGE: u32 = u32::MAX;
 /// Page table entry of the I/O page.
@@ -363,25 +363,30 @@ pub struct Driver<W: Watch> {
     pub hw: Hw<W>,
 }
 
-impl<W: Watch> Driver<W> {
-    /// Returns a driver with the sections loaded into memory, or an error when one does not fit.
-    pub fn new(sections: &[(u32, Vec<u8>)], e: Entry) -> CpuResult<Driver<W>> {
-        let mut mem = Mem::new();
-        for (base, size) in [(MAIN, MAIN_SIZE), (WRAM, WRAM_SIZE), (RET, 0x1000), (VRAM, VRAM_SIZE)] {
-            mem.map(base, size);
+/// Returns the ARM7 memory map with the program sections loaded, or an error when one does not fit.
+pub(crate) fn arm7_memory(sections: &[(u32, Vec<u8>)]) -> CpuResult<Mem> {
+    let mut mem = Mem::new();
+    for (base, size) in [(MAIN, MAIN_SIZE), (WRAM, WRAM_SIZE), (RET, 0x1000), (VRAM, VRAM_SIZE)] {
+        mem.map(base, size);
+    }
+    let mut alias = 0x0381_0000u32;
+    while alias < 0x0400_0000 {
+        mem.mirror(alias, 0x1_0000, 0x0380_0000);
+        alias += 0x1_0000;
+    }
+    mem.table[(IO >> 16) as usize] = IO_PAGE;
+    for (base, data) in sections {
+        if !data.is_empty() {
+            mem.write(*base, data)?;
         }
-        let mut alias = 0x0381_0000u32;
-        while alias < 0x0400_0000 {
-            mem.mirror(alias, 0x1_0000, 0x0380_0000);
-            alias += 0x1_0000;
-        }
-        mem.table[(IO >> 16) as usize] = IO_PAGE;
-        for (base, data) in sections {
-            if !data.is_empty() {
-                mem.write(*base, data)?;
-            }
-        }
-        let hw = Hw {
+    }
+    Ok(mem)
+}
+
+impl<W: Watch> Hw<W> {
+    /// Returns the hardware around a memory, with no draw hook when draw_at is 0.
+    pub(crate) fn new(mem: Mem, draw_at: u32) -> Hw<W> {
+        Hw {
             mem,
             io: vec![0; 0x1_0000],
             regs: [0; 0x120],
@@ -389,9 +394,16 @@ impl<W: Watch> Driver<W> {
             started: Vec::new(),
             watch_range: (0, 0),
             watch: None,
-            draw_at: e.calc_random & !1,
+            draw_at,
             back: 0,
-        };
+        }
+    }
+}
+
+impl<W: Watch> Driver<W> {
+    /// Returns a driver with the sections loaded into memory, or an error when one does not fit.
+    pub fn new(sections: &[(u32, Vec<u8>)], e: Entry) -> CpuResult<Driver<W>> {
+        let hw = Hw::new(arm7_memory(sections)?, e.calc_random & !1);
         Ok(Driver { e, cpu: Cpu::default(), hw })
     }
 

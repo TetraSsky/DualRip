@@ -303,7 +303,7 @@ class ExportDialog(QDialog):
             return total
         if sel is not None:
             return len(sel)
-        if kind == 'dse':
+        if kind in ('dse', 'sdfd'):
             return len(sdat.folders[ident])
         return len(sdat.seqarc(ident).entries)
 
@@ -314,7 +314,7 @@ class ExportDialog(QDialog):
         for sk, kind, ident, sel, layers in self._jobs:
             sdat = self._sdat(sk)
             sdat_label = self._sdats[sk][0]
-            if kind == 'carc' or kind == 'dse':
+            if kind in ('carc', 'dse', 'sdfd'):
                 members = sdat.folders[ident]
                 if sel is None:
                     self.log.appendPlainText(f'[{sdat_label}] {ident} - all {len(members)} sounds')

@@ -35,18 +35,19 @@ pub struct Entry {
 }
 
 /// Sections of an ARM7 program, addressed by RAM address.
-struct Code<'a> {
-    secs: Vec<(u32, &'a [u8])>,
+pub(crate) struct Code<'a> {
+    /// RAM address and bytes of each section.
+    pub(crate) secs: Vec<(u32, &'a [u8])>,
 }
 
 impl<'a> Code<'a> {
     /// Returns the base and bytes of the section containing addr, or None when there is none.
-    fn section(&self, addr: u32) -> Option<(u32, &'a [u8])> {
+    pub(crate) fn section(&self, addr: u32) -> Option<(u32, &'a [u8])> {
         self.secs.iter().copied().find(|&(base, data)| addr >= base && ((addr - base) as usize) < data.len())
     }
 
     /// Returns the instruction at addr, or None when it cannot be decoded.
-    fn decode(&self, mode: Mode, addr: u32) -> Option<Insn> {
+    pub(crate) fn decode(&self, mode: Mode, addr: u32) -> Option<Insn> {
         let (base, data) = self.section(addr)?;
         let mut x = decode(data, mode, i64::from(addr - base))?;
         x.addr += i64::from(base);
@@ -57,7 +58,7 @@ impl<'a> Code<'a> {
     }
 
     /// Returns the instructions from start up to end, stopping at the first undecodable one.
-    fn run(&self, mode: Mode, start: u32, end: u32) -> Vec<Insn> {
+    pub(crate) fn run(&self, mode: Mode, start: u32, end: u32) -> Vec<Insn> {
         let mut out = Vec::new();
         let mut a = start;
         while a < end {
@@ -76,7 +77,7 @@ impl<'a> Code<'a> {
     }
 
     /// Returns the value a pc-relative load reads.
-    fn literal(&self, mode: Mode, x: &Insn) -> Option<u32> {
+    pub(crate) fn literal(&self, mode: Mode, x: &Insn) -> Option<u32> {
         match mode {
             Mode::Arm => {
                 if x.kind == Kind::Load && x.rn == 15 && x.width == 4 && x.raw & 0x0E00_0000 == 0x0400_0000 {
@@ -96,7 +97,7 @@ impl<'a> Code<'a> {
     }
 
     /// Returns the bl calls of both instruction sets, keyed by target.
-    fn calls(&self) -> HashMap<u32, Vec<(Mode, u32)>> {
+    pub(crate) fn calls(&self) -> HashMap<u32, Vec<(Mode, u32)>> {
         let mut out: HashMap<u32, Vec<(Mode, u32)>> = HashMap::new();
         for &(base, data) in &self.secs {
             let mut off = 0;

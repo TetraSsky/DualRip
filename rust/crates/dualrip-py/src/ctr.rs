@@ -272,15 +272,16 @@ impl CtrArchive {
         Some((request.id, request.program, request.key, bank, total, draws))
     }
 
-    /// Returns (event id, actions, variants) of a Wwise event, each action (name, target id, target kind, delay in ms).
+    /// Returns (event id, actions, variant labels) of a Wwise event, each action (name, target id, target kind, delay in ms), each label what its variant chooses.
     #[allow(clippy::type_complexity)]
-    fn event_info(&self, py: Python<'_>, sound: &CtrSound) -> Option<(u32, Vec<(String, u32, String, f64)>, usize)> {
+    fn event_info(&self, py: Python<'_>, sound: &CtrSound) -> Option<(u32, Vec<(String, u32, String, f64)>, Vec<String>)> {
         let reader = self.read_lock(py);
         let set = reader.wwise.as_ref()?;
         let Some(dualrip_core::ctr::archive::WwiseItem::Event(event)) = sound.inner.wwise else { return None };
         let actions =
             set.project.describe(event).into_iter().map(|(name, target, kind, delay)| (name.to_string(), target, kind.to_string(), delay)).collect();
-        Some((event, actions, set.project.variants(event)))
+        let labels = (0..set.project.variants(event)).map(|variant| set.project.variant_label(event, variant)).collect();
+        Some((event, actions, labels))
     }
 
     /// Returns the number of draws of a request or variants of an event, one when it has none.

@@ -13,6 +13,7 @@ use crate::lle::render::LleRenderer;
 use crate::pytext::{repr_bytes, unpack_short};
 use crate::sdat::sbnk::BankEntry;
 use crate::sdat::{cprims::cnv_scale, render::LiveRenderer, strm::Strm, ArchiveEntry, Sdat};
+use crate::sdfd::archive::{SdfdArchive, SdfdSound};
 use crate::wav;
 
 /// Columns of every manifest.csv, in output order.
@@ -1195,6 +1196,107 @@ pub fn rip_dse_folder(
         }
         batch.row(manifest_row(&res, &res.name, entry.kind, &entry.bank_name, None), res.status);
         Ok(res)
+    })?;
+    batch.finish(folder.to_string(), folder.to_string(), total, None)
+}
+
+/// Renders one variant of an SDFD sound with the game's driver.
+pub fn render_sdfd_one(archive: &SdfdArchive, sound: &SdfdSound, variant: usize, rate: f64, keep_audio: bool) -> (RenderResult, Option<Pcm>) {
+    let name = sound.name();
+    let rendered = match archive.render(sound.index, variant, rate) {
+        Ok(rendered) => rendered,
+        Err(error) => return (RenderResult::error(sound.index, &name, sound.kind.to_string(), error.to_string()), None),
+    };
+    let loop_marks = rendered.loop_points.map(|(start, end)| (i64::from(start), i64::from(end)));
+    let pcm = Pcm { rate: rate as u32, channels: vec![rendered.left, rendered.right], loop_marks };
+    let samples = pcm.interleaved();
+    let frames = samples.len() / 2;
+    let peak = peak_of(&samples);
+    let status = status_of(frames, peak, loop_marks.is_some());
+    let mut res = RenderResult {
+        index: sound.index,
+        name,
+        status,
+        bank_label: sound.kind.to_string(),
+        rate: Some(rate as u32),
+        sample_rate: rate as u32,
+        ..RenderResult::default()
+    };
+    res.duration = frames as f64 / rate;
+    res.loop_start = loop_marks.map(|(start, _)| start as f64 / rate);
+    res.loop_end = loop_marks.map(|(_, end)| end as f64 / rate);
+    res.peak = peak;
+    if keep_audio {
+        res.audio = Some(pcm.stereo());
+    }
+    (res, Some(pcm))
+}
+
+/// Decodes one sample of an SDFD block at its own rate, as its raw data plays.
+pub fn render_sdfd_sample(archive: &SdfdArchive, block: usize, offset: usize, keep_audio: bool) -> RenderResult {
+    let name = format!("sample {offset:#x}");
+    let Some((samples, rate, loop_start)) = archive.sample_pcm(block, offset) else {
+        return RenderResult::error(offset, &name, String::new(), "unreadable sample".to_string());
+    };
+    let frames = samples.len();
+    let loop_marks = loop_start.map(|start| (start as i64, frames as i64));
+    let pcm = Pcm { rate, channels: vec![samples.clone(), samples], loop_marks };
+    let interleaved = pcm.interleaved();
+    let peak = peak_of(&interleaved);
+    let mut res = RenderResult {
+        index: offset,
+        name,
+        status: status_of(frames, peak, loop_marks.is_some()),
+        rate: Some(rate),
+        sample_rate: rate,
+        ..RenderResult::default()
+    };
+    res.duration = frames as f64 / f64::from(rate.max(1));
+    res.loop_start = loop_marks.map(|(start, _)| start as f64 / f64::from(rate.max(1)));
+    res.loop_end = loop_marks.map(|(_, end)| end as f64 / f64::from(rate.max(1)));
+    res.peak = peak;
+    if keep_audio {
+        res.audio = Some(pcm.stereo());
+    }
+    res
+}
+
+/// Exports one folder of an SDFD archive, one WAV per variant of each sound, the wanted variants only when given.
+#[allow(clippy::too_many_arguments)]
+pub fn rip_sdfd_folder(
+    archive: &SdfdArchive,
+    folder: &str,
+    out_root: &Path,
+    rate: f64,
+    only: Option<&[usize]>,
+    variants: Option<&HashMap<usize, BTreeSet<usize>>>,
+    progress: &mut dyn FnMut(usize, usize, &RenderResult),
+    should_cancel: &mut dyn FnMut() -> bool,
+) -> io::Result<Summary> {
+    let members = archive.folders().into_iter().find(|(key, _)| key == folder).map(|(_, members)| members).unwrap_or_default();
+    let todo: Vec<usize> = members.into_iter().filter(|index| only.is_none_or(|wanted| wanted.contains(index))).collect();
+    let total: usize = todo.iter().map(|&index| archive.sound(index).map_or(1, |sound| sound.variants.len().max(1))).sum();
+    let mut batch = Batch::open(out_root.join(sanitize(folder)), progress, should_cancel)?;
+    run_entries(&mut batch, todo, |batch, index| {
+        let sound = archive.sound(index).expect("a folder lists the archive's sounds");
+        let count = sound.variants.len().max(1);
+        let wanted: Vec<usize> = match variants.and_then(|chosen| chosen.get(&index)) {
+            Some(chosen) if !chosen.is_empty() => chosen.iter().copied().filter(|&k| k < count).collect(),
+            _ => (0..count).collect(),
+        };
+        let mut last = None;
+        for k in wanted {
+            let (res, pcm) = render_sdfd_one(archive, sound, k, rate, false);
+            let file = if count > 1 { format!("{}_{}", sanitize(&sound.name()), k + 1) } else { sanitize(&sound.name()) };
+            if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
+                batch.write(&format!("{file}.wav"), &wav::encode(&pcm.interleaved(), 2, pcm.rate, wav_loops(pcm.loop_marks)))?;
+            }
+            let label = sound.variant_label(k);
+            let name = if label.is_empty() { sound.name() } else { format!("{} ({label})", sound.name()) };
+            batch.row(manifest_row(&res, &name, sound.kind, "", Some(sound.volume as i32)), res.status);
+            last = Some(res);
+        }
+        Ok(last.unwrap_or_else(|| RenderResult::error(index, &sound.name(), sound.kind.to_string(), String::new())))
     })?;
     batch.finish(folder.to_string(), folder.to_string(), total, None)
 }

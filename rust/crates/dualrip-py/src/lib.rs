@@ -12,6 +12,7 @@ mod dse;
 mod export;
 mod live;
 mod sdat;
+mod sdfd;
 
 create_exception!(_core, Boot9RequiredError, PyRuntimeError, "An encrypted 3DS ROM was opened without a boot ROM file");
 
@@ -73,7 +74,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
                 ("wsd", "Wave sound (CWSD)"),
                 ("strm", "Stream (BCSTM)"),
                 ("req", "Sound effect (SREQ)"),
-                ("evt", "Event (Wwise)"),
+                ("evt", "Event (BNK)"),
                 ("wem", "Wave (WEM)"),
             ],
         )?,
@@ -82,6 +83,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     sdat::register(m)?;
     ctr::register(m)?;
     dse::register(m)?;
+    sdfd::register(m)?;
     live::register(m)?;
     export::register(m)?;
     Ok(())

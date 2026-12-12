@@ -622,14 +622,78 @@ fn run_sdat(args: &Args, archive: Sdat, from_rom: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Lists or exports the folders of a ROM's SDFD sound data, played by the ROM's own driver.
+fn run_sdfd(args: &Args, path: &Path) -> ExitCode {
+    let archive = match open::open_sdfd_rom(path) {
+        Ok(archive) => archive,
+        Err(_) => {
+            println!("no SDAT, DSE or SDFD audio found in {}", file_name(path));
+            return ExitCode::from(1);
+        }
+    };
+    let folders = archive.folders();
+    if args.list {
+        let count = |kind: &str| archive.sounds.iter().filter(|sound| sound.kind == kind).count();
+        let variants: usize = archive.sounds.iter().map(|sound| sound.variants.len()).sum();
+        println!(
+            "{}: {} sounds ({} music, {} jingles, {} effects), {variants} variants, {} blocks",
+            archive.label,
+            archive.sounds.len(),
+            count("music"),
+            count("jingle"),
+            count("sfx"),
+            archive.blocks.len()
+        );
+        for (name, members) in &folders {
+            println!("{name}  ({} sounds)", members.len());
+        }
+        return ExitCode::SUCCESS;
+    }
+    let present: Vec<&str> = folders.iter().map(|(name, _)| name.as_str()).collect();
+    let selected: Vec<&str> = match &args.folder {
+        None => present.clone(),
+        Some(list) if list.len() == 1 && list[0] == "all" => present.clone(),
+        Some(list) => {
+            let unknown: Vec<&str> = list.iter().map(String::as_str).filter(|name| !present.contains(name)).collect();
+            if !unknown.is_empty() {
+                println!("error: unknown folder(s): {} (see --list)", unknown.join(", "));
+                return ExitCode::from(1);
+            }
+            list.iter().map(String::as_str).collect()
+        }
+    };
+    let only_ids: Vec<usize> = args.only.iter().map(|&id| as_index(id)).filter(|&id| id != usize::MAX).collect();
+    let only = if args.only.is_empty() { None } else { Some(only_ids.as_slice()) };
+    let out = args.out.clone().unwrap_or_else(|| PathBuf::from("DualRip_out"));
+    for folder in selected {
+        let count = folders.iter().find(|(name, _)| name == folder).map_or(0, |(_, members)| members.len());
+        println!("=== {folder}: {count} sounds");
+        let summary = match export::rip_sdfd_folder(
+            &archive,
+            folder,
+            &out,
+            args.rate as f64,
+            only,
+            None,
+            &mut |_, _, res| print_progress(res),
+            &mut || false,
+        ) {
+            Ok(summary) => summary,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        print_counts(&summary.counts);
+    }
+    ExitCode::SUCCESS
+}
+
 /// Lists or exports a DSE archive's folders.
 fn run_dse(args: &Args, path: &Path) -> ExitCode {
     let archive = match open::open_dse_rom(path) {
         Ok(archive) if !archive.entries.is_empty() => archive,
-        _ => {
-            println!("no SDAT or DSE audio found in {}", file_name(path));
-            return ExitCode::from(1);
-        }
+        _ => return run_sdfd(args, path),
     };
     if args.stream_mode != "multiple" {
         println!("warning: --stream-mode has no effect on DSE input, ignored");

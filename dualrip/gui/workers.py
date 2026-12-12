@@ -17,6 +17,7 @@ from .._core import (
     rip_archive,
     rip_ctr_folder,
     rip_dse_folder,
+    rip_sdfd_folder,
     rip_sequences,
     rip_streams,
     preview_variables,
@@ -589,6 +590,34 @@ class DsePreviewWorker(_ThreadWorker):
             return
         self._emit(self.done, self._key, res)
 
+class SdfdPreviewWorker(_ThreadWorker):
+    """Renders one SDFD sound variant, or decodes one of its samples, fully in memory for preview."""
+
+    done = Signal(object, object)
+    failed = Signal(object, str)
+
+    def __init__(self, key, archive, render, parent=None):
+        """Stores the request: render is called with the archive and returns the result."""
+        super().__init__(parent)
+        self._key = key
+        self._archive = archive
+        self._render = render
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def _run(self):
+        """Renders and emits done, or failed on error, unless cancelled."""
+        try:
+            res = self._render(self._archive)
+        except Exception as exc:
+            self._emit(self.failed, self._key, str(exc))
+            return
+        if self._cancel.is_set():
+            return
+        self._emit(self.done, self._key, res)
+
 class StrmPreviewWorker(_ThreadWorker):
     """Decodes one SDAT stream fully in memory for preview."""
 
@@ -687,7 +716,7 @@ class BatchWorker(_ThreadWorker):
             return total
         if sel is not None:
             return len(sel)
-        if kind == 'dse':
+        if kind in ('dse', 'sdfd'):
             return len(self._sdat(sk).folders[ident])
         return len(self._sdat(sk).seqarc(ident).entries)
 
@@ -720,6 +749,10 @@ class BatchWorker(_ThreadWorker):
                         all_groups=self._group_all,
                         progress=progress,
                         should_cancel=self._cancel.is_set,
+                    )
+                elif kind == 'sdfd':
+                    summary = rip_sdfd_folder(
+                        sdat, ident, self._out_root, rate=self._rate, only=sel, variants=layers, progress=progress, should_cancel=self._cancel.is_set
                     )
                 elif kind == 'dse':
                     summary = rip_dse_folder(

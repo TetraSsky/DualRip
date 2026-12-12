@@ -12,6 +12,7 @@ pub mod open;
 pub mod period;
 pub mod pytext;
 pub mod sdat;
+pub mod sdfd;
 pub mod sha256;
 pub mod wav;
 pub mod wwise;

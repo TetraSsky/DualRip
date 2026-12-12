@@ -23,6 +23,7 @@
 - Loop points in `manifest.csv` and embedded in the WAV as a `smpl` chunk.
 - 3DS streams decode bit-exact: BCSTM, and for games without a CSAR archive the MCA streams and the MCA sound effect waves packed in ARC containers. Sequences and wave sounds render through the same raw-export policy as NDS.
 - 3DS games built on Wwise (soundbank version 72 and AKPK packages) open as events, banks and streams; each event renders the way the engine plays it, one file per variant.
+- DS games with SDFD sound data play through the ROM's own ARM7 sound driver, located by the shape of its code: music, jingles and effects by block, with the variants the loaded level and the music branch give them.
 - Multi-channel 3DS streams keep their stereo layers apart: one WAV per layer (`_c0-1`, `_c2-3`, ...), a single multichannel WAV, or both.
 - Every sequenced format (NDS effects and music, 3DS sequences, DSE music and effects) previews live: exact length and loop points first, then synthesis on demand with instant seek.
 
@@ -113,6 +114,7 @@ rust/crates/dualrip-core/src/nds.rs    NDS ROM extraction
 rust/crates/dualrip-core/src/lle/      the ROM's own ARM7 sound driver run by an ARMv4T interpreter (DS renders), and the ARM CPU both consoles share
 rust/crates/dualrip-core/src/ctr/      CSAR/CSEQ/CBNK/CWAR/CWSD/BCSTM/MCA/ARC, 3DS ROM extraction and the CSEQ sequencer/channel/render
 rust/crates/dualrip-core/src/wwise/    Wwise soundbanks, AKPK packages, WEM decoding and event rendering
+rust/crates/dualrip-core/src/sdfd/     SDFD sound data: blocks, sounds, banks, samples and their variants
 rust/crates/dualrip-core/src/lle3ds/   the game's own 3DS sound library run on an ARMv6K + VFP interpreter, with a DSP computed from its protocol (3DS sequence renders)
 rust/crates/dualrip-core/src/dse/      SMDL/SEDL/SWDL/SADL, GFSA containers and the DSE synthesis
 rust/crates/dualrip-core/src/bankmap.rs  static patch scan + auto bank resolution

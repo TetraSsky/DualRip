@@ -14,6 +14,8 @@ pub mod locate;
 pub mod mixer;
 /// Renders a sound by running the sound driver.
 pub mod render;
+/// The ARM7 sound driver of SDFD sound data, located by the shape of its code.
+pub mod sdfd;
 /// VFPv2 single and double precision arithmetic.
 pub mod vfp;
 
