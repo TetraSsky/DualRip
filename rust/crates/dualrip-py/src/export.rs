@@ -13,6 +13,7 @@ use dualrip_core::export::{self, RenderResult as CoreResult, Summary};
 
 use crate::ctr::{CtrArchive, CtrSound};
 use crate::dse::{DseArchive, DseEntry};
+use crate::sbin::SbinArchive;
 use crate::sdat::{BankResolver, SdatFile, SeqArc, SeqEntry};
 use crate::sdfd::{SdfdArchive, SdfdSound};
 use crate::stereo_array;
@@ -374,6 +375,30 @@ fn rip_sdfd_folder(
     })
 }
 
+/// Decodes one entry of a bank file at its own rate, looping where the game's engine loops it.
+#[pyfunction]
+#[pyo3(signature = (archive, file, entry, keep_audio=true))]
+fn render_sbin_one(py: Python<'_>, archive: &SbinArchive, file: usize, entry: usize, keep_audio: bool) -> PyResult<RenderResult> {
+    let (res, _pcm) = py.detach(|| export::render_sbin_one(&archive.inner, file, entry, keep_audio));
+    result(py, res)
+}
+
+/// Exports the entries of one bank file, the wanted entries only when given.
+#[pyfunction]
+#[pyo3(signature = (archive, file, out_root, only=None, progress=None, should_cancel=None))]
+fn rip_sbin_file(
+    py: Python<'_>,
+    archive: &SbinArchive,
+    file: usize,
+    out_root: PathBuf,
+    only: Option<BTreeSet<usize>>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    run_batch(py, progress, should_cancel, |report, cancel| export::rip_sbin_file(&archive.inner, file, &out_root, only.as_deref(), report, cancel))
+}
+
 /// Registers the export classes and functions on the module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RenderResult>()?;
@@ -384,6 +409,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(render_sdfd_one, m)?)?;
     m.add_function(wrap_pyfunction!(render_sdfd_sample, m)?)?;
     m.add_function(wrap_pyfunction!(rip_sdfd_folder, m)?)?;
+    m.add_function(wrap_pyfunction!(render_sbin_one, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_sbin_file, m)?)?;
     m.add_function(wrap_pyfunction!(rip_sequences, m)?)?;
     m.add_function(wrap_pyfunction!(rip_archive, m)?)?;
     m.add_function(wrap_pyfunction!(rip_streams, m)?)?;

@@ -11,6 +11,7 @@ mod ctr;
 mod dse;
 mod export;
 mod live;
+mod sbin;
 mod sdat;
 mod sdfd;
 
@@ -83,6 +84,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     sdat::register(m)?;
     ctr::register(m)?;
     dse::register(m)?;
+    sbin::register(m)?;
     sdfd::register(m)?;
     live::register(m)?;
     export::register(m)?;

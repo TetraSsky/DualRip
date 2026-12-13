@@ -626,10 +626,7 @@ fn run_sdat(args: &Args, archive: Sdat, from_rom: bool) -> ExitCode {
 fn run_sdfd(args: &Args, path: &Path) -> ExitCode {
     let archive = match open::open_sdfd_rom(path) {
         Ok(archive) => archive,
-        Err(_) => {
-            println!("no SDAT, DSE or SDFD audio found in {}", file_name(path));
-            return ExitCode::from(1);
-        }
+        Err(_) => return run_sbin(args, path),
     };
     let folders = archive.folders();
     if args.list {
@@ -678,6 +675,56 @@ fn run_sdfd(args: &Args, path: &Path) -> ExitCode {
             &mut |_, _, res| print_progress(res),
             &mut || false,
         ) {
+            Ok(summary) => summary,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        print_counts(&summary.counts);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Lists or exports the sample bank files of a ROM, looped where the game's engine loops them.
+fn run_sbin(args: &Args, path: &Path) -> ExitCode {
+    let archive = match open::open_sbin_rom(path) {
+        Ok(archive) => archive,
+        Err(_) => {
+            println!("no SDAT, DSE, SDFD or sample bank audio found in {}", file_name(path));
+            return ExitCode::from(1);
+        }
+    };
+    let present: Vec<&str> = archive.files.iter().map(|file| file.name.as_str()).collect();
+    if args.list {
+        let looped: usize = archive.files.iter().map(|file| file.loops.len()).sum();
+        let total: usize = archive.files.iter().map(|file| file.entries.len()).sum();
+        println!("{}: {} bank files, {total} samples, {looped} looping", archive.label, archive.files.len());
+        for file in &archive.files {
+            let how = if file.streamed { "streamed" } else { "loaded" };
+            println!("{}  ({} samples, {how}, {} looping)", file.name, file.entries.len(), file.loops.len());
+        }
+        return ExitCode::SUCCESS;
+    }
+    let selected: Vec<&str> = match &args.folder {
+        None => present.clone(),
+        Some(list) if list.len() == 1 && list[0] == "all" => present.clone(),
+        Some(list) => {
+            let unknown: Vec<&str> = list.iter().map(String::as_str).filter(|name| !present.contains(name)).collect();
+            if !unknown.is_empty() {
+                println!("error: unknown folder(s): {} (see --list)", unknown.join(", "));
+                return ExitCode::from(1);
+            }
+            list.iter().map(String::as_str).collect()
+        }
+    };
+    let only_ids: Vec<usize> = args.only.iter().map(|&id| as_index(id)).filter(|&id| id != usize::MAX).collect();
+    let only = if args.only.is_empty() { None } else { Some(only_ids.as_slice()) };
+    let out = args.out.clone().unwrap_or_else(|| PathBuf::from("DualRip_out"));
+    for name in selected {
+        let Some(file) = archive.files.iter().position(|file| file.name == name) else { continue };
+        println!("=== {name}: {} samples", archive.files[file].entries.len());
+        let summary = match export::rip_sbin_file(&archive, file, &out, only, &mut |_, _, res| print_progress(res), &mut || false) {
             Ok(summary) => summary,
             Err(error) => {
                 eprintln!("error: {error}");

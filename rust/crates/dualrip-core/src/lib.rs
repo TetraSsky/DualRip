@@ -11,6 +11,7 @@ pub mod nds;
 pub mod open;
 pub mod period;
 pub mod pytext;
+pub mod sbin;
 pub mod sdat;
 pub mod sdfd;
 pub mod sha256;

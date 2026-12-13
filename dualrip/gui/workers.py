@@ -17,6 +17,7 @@ from .._core import (
     rip_archive,
     rip_ctr_folder,
     rip_dse_folder,
+    rip_sbin_file,
     rip_sdfd_folder,
     rip_sequences,
     rip_streams,
@@ -716,7 +717,7 @@ class BatchWorker(_ThreadWorker):
             return total
         if sel is not None:
             return len(sel)
-        if kind in ('dse', 'sdfd'):
+        if kind in ('dse', 'sdfd', 'sbin'):
             return len(self._sdat(sk).folders[ident])
         return len(self._sdat(sk).seqarc(ident).entries)
 
@@ -749,6 +750,10 @@ class BatchWorker(_ThreadWorker):
                         all_groups=self._group_all,
                         progress=progress,
                         should_cancel=self._cancel.is_set,
+                    )
+                elif kind == 'sbin':
+                    summary = rip_sbin_file(
+                        sdat, sdat.file_index(ident), self._out_root, only=sel, progress=progress, should_cancel=self._cancel.is_set
                     )
                 elif kind == 'sdfd':
                     summary = rip_sdfd_folder(

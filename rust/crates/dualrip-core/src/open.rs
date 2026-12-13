@@ -404,6 +404,18 @@ pub fn open_sdfd_rom(path: &Path) -> Result<crate::sdfd::archive::SdfdArchive, O
     crate::sdfd::archive::SdfdArchive::new(file_name(path), data.to_vec(), sections).map_err(OpenError::Format)
 }
 
+/// Returns the sample banks of a DS ROM with the loop decisions of the game's engine.
+pub fn open_sbin_rom(path: &Path) -> Result<crate::sbin::archive::SbinArchive, OpenError> {
+    let image = read(path)?;
+    let rom = parse_rom(&image)?;
+    let files = (0..rom.len()).filter_map(|index| Some((rom.name(index)?.to_string(), rom.file(index).to_vec()))).collect();
+    let word = |at: usize| image.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let (offset, base, size) = (word(0x20), word(0x28), word(0x2C));
+    let arm9 = crate::slice(&image, offset, offset + size);
+    crate::sbin::archive::SbinArchive::new(file_name(path), files, base as u32, arm9)
+        .ok_or_else(|| OpenError::Format(Error::Text("no sample banks with their engine".into())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -48,8 +48,11 @@ from .._core import (
     open_bcsar,
     open_ctr_rom,
     open_dse_rom,
+    open_sbin_rom,
     open_sdfd_rom,
+    SbinArchive,
     SdfdArchive,
+    render_sbin_one,
     render_sdfd_one,
     render_sdfd_sample,
     parse_bank_map,
@@ -127,6 +130,11 @@ def sdfd_bank_info(banks):
     if not numbers:
         return ''
     return ('bank ' if len(numbers) == 1 else 'banks ') + ', '.join(numbers)
+
+
+def sbin_format(entry):
+    """Returns the codec, channel count and rate of a bank file sample, like the other formats' streams."""
+    return f'{entry.codec}, 1 ch, {entry.rate} Hz'
 
 
 def sdfd_sample_format(fmt, rate):
@@ -686,7 +694,10 @@ class MainWindow(QMainWindow):
             try:
                 arch = open_sdfd_rom(path)
             except (ValueError, OSError):
-                raise ValueError('no SDAT, DSE or SDFD audio found in this ROM') from None
+                try:
+                    arch = open_sbin_rom(path)
+                except (ValueError, OSError):
+                    raise ValueError('no SDAT, DSE, SDFD or sample bank audio found in this ROM') from None
         self._clear_all()
         self._sdats['0'] = (arch.label, arch)
         self._sdat_path = os.path.basename(path)
@@ -788,6 +799,9 @@ class MainWindow(QMainWindow):
                 continue
             if isinstance(sdat, SdfdArchive):
                 self._fill_tree_sdfd(sdat_key, label, sdat, single)
+                continue
+            if isinstance(sdat, SbinArchive):
+                self._fill_tree_sbin(sdat_key, label, sdat)
                 continue
             if isinstance(sdat, DseArchive):
                 self._fill_tree_dse(sdat_key, label, sdat, single)
@@ -1123,6 +1137,43 @@ class MainWindow(QMainWindow):
         if single:
             root.setExpanded(True)
 
+    def _fill_tree_sbin(self, sdat_key, label, arch):
+        """Builds the tree of sample bank files: one category per file, one item per sample."""
+        root = QTreeWidgetItem([label, '', ''])
+        root.setData(0, ROLE_KIND, 'sbin')
+        root.setData(0, ROLE_SDAT, sdat_key)
+        root.setFlags(root.flags() & ~Qt.ItemIsSelectable)
+        for name, members in arch.folders.items():
+            looping = sum(1 for e in members if e.looping)
+            cat = QTreeWidgetItem([f'{name} (BIN)', '', f'{len(members)}'])
+            cat.setData(0, ROLE_KIND, 'sbcat')
+            cat.setData(0, ROLE_ARC, name)
+            cat.setData(0, ROLE_SDAT, sdat_key)
+            cat.setToolTip(2, f'{"streamed" if members and members[0].streamed else "loaded"}, {looping} looping')
+            for e in members:
+                it = QTreeWidgetItem([e.name, str(e.index), sbin_format(e) + (', loop' if e.looping else '')])
+                it.setData(0, ROLE_KIND, 'sbent')
+                it.setData(0, ROLE_ARC, name)
+                it.setData(0, ROLE_INDEX, e.index)
+                it.setData(0, ROLE_LAYER, e.file)
+                it.setData(0, ROLE_SDAT, sdat_key)
+                self._item_index[(sdat_key, 'sbin', e.file, e.index)] = it
+                cat.addChild(it)
+            root.addChild(cat)
+        files = arch.files
+        root.setText(2, f'{len(arch.sounds)} samples, {len(files)} bank files')
+        self.tree.addTopLevelItem(root)
+        root.setExpanded(True)
+
+    def _current_sbin_entry(self):
+        """Returns (archive, sdat_key, entry) for the current bank file sample, or three Nones."""
+        it = self.tree.currentItem()
+        if it is None or not self._sdats or it.data(0, ROLE_KIND) != 'sbent':
+            return None, None, None
+        sk = self._sdat_key_for(it)
+        arch = self._sdats[sk][1]
+        return arch, sk, arch.folders[it.data(0, ROLE_ARC)][it.data(0, ROLE_INDEX)]
+
     def _fill_tree_sdfd(self, sdat_key, label, arch, single):
         """Builds the tree of SDFD sound data: sounds by kind then block, each variant a child, then the banks of each block."""
         root = QTreeWidgetItem([label, '', ''])
@@ -1279,14 +1330,14 @@ class MainWindow(QMainWindow):
         total_strm = 0
         n_sdats = len(self._sdats)
         for _label, sdat in self._sdats.values():
-            if isinstance(sdat, (CtrArchive, DseArchive, SdfdArchive)):
+            if isinstance(sdat, (CtrArchive, DseArchive, SdfdArchive, SbinArchive)):
                 total_sounds += len(sdat.sounds)
                 continue
             total_sounds += sum(c for _i, _n, c in sdat.seqarc_list)
             total_sseq += len(sdat.sequence_list)
             total_strm += len(sdat.stream_list)
         base = os.path.basename(self._sdat_path or '')
-        all_ctr = all(isinstance(o, (CtrArchive, DseArchive, SdfdArchive)) for _l, o in self._sdats.values())
+        all_ctr = all(isinstance(o, (CtrArchive, DseArchive, SdfdArchive, SbinArchive)) for _l, o in self._sdats.values())
         if all_ctr:
             self.statusBar().showMessage(f'{base} - {total_sounds} sounds.')
         else:
@@ -1439,6 +1490,9 @@ class MainWindow(QMainWindow):
         _arch, sk, fsound, fvariant = self._current_sdfd_sound()
         if fsound is not None:
             return self._sdfd_cache_key(sk, fsound, fvariant)
+        _arch, sk, sentry = self._current_sbin_entry()
+        if sentry is not None:
+            return (self._generation, sk, 'sbin', sentry.file, sentry.index)
         it = self.tree.currentItem()
         if it is not None and it.data(0, ROLE_KIND) == 'sfinst' and it.data(0, ROLE_LAYER) is not None:
             return (self._generation, self._sdat_key_for(it), 'sdfdsample', it.data(0, ROLE_INDEX), it.data(0, ROLE_LAYER))
@@ -1454,7 +1508,7 @@ class MainWindow(QMainWindow):
             return
         sdat = self._sdat_for(it)
         kind = it.data(0, ROLE_KIND)
-        self.player.setVisible(kind in ('entry', 'seq', 'centry', 'cstrmlayer', 'dseq', 'strm', 'sfsnd', 'sfvar', 'sfinst'))
+        self.player.setVisible(kind in ('entry', 'seq', 'centry', 'cstrmlayer', 'dseq', 'strm', 'sfsnd', 'sfvar', 'sfinst', 'sbent'))
         for lbl in (self.lbl_bank, self.lbl_format, self.lbl_volume, self.lbl_duration, self.lbl_loop, self.lbl_status):
             lbl.setText('-')
         shown_banks = []
@@ -1578,6 +1632,20 @@ class MainWindow(QMainWindow):
                 self.lbl_status.setText('no level block holds the programs it plays')
             self.lbl_volume.setText(str(sound.volume))
             self._show_render(self._cache.get(self._sdfd_cache_key(sk, sound, variant)))
+        elif kind == 'sbent':
+            _arch, sk, e = self._current_sbin_entry()
+            self.lbl_name.setText(e.name)
+            self.lbl_kind.setText('Stream (BIN)' if e.streamed else 'Sample (BIN)')
+            self.lbl_where.setText(f'{e.file:03d} {e.file_name} [{e.index}]')
+            self.lbl_format.setText(sbin_format(e))
+            self.lbl_volume.setText(str(e.volume))
+            self._show_render(self._cache.get(self._current_key()))
+        elif kind == 'sbcat':
+            arch = self._sdat_for(it)
+            self.lbl_name.setText(it.text(0))
+            self.lbl_kind.setText('Sample bank (BIN)')
+            self.lbl_where.setText(f'{it.text(2)} samples')
+            self.lbl_status.setText(it.toolTip(2))
         elif kind in ('sfblk', 'sfbank'):
             block = it.data(0, ROLE_INDEX)
             self.lbl_name.setText(it.text(0))
@@ -1997,6 +2065,10 @@ class MainWindow(QMainWindow):
             variant = fvariant or 0
             self._play_sdfd(fsk, farch, fsound.name, lambda a, s=fsound: render_sdfd_one(a, s, rate, variant=variant))
             return
+        barch, bsk, bentry = self._current_sbin_entry()
+        if bentry is not None:
+            self._play_sdfd(bsk, barch, bentry.name, lambda a, f=bentry.file, k=bentry.index: render_sbin_one(a, f, k))
+            return
         it = self.tree.currentItem()
         if it is not None and it.data(0, ROLE_KIND) == 'sfinst':
             offset = it.data(0, ROLE_LAYER)
@@ -2341,7 +2413,7 @@ class MainWindow(QMainWindow):
                 idx = it.data(0, ROLE_INDEX)
                 p['partial'].setdefault(arc, set()).add(idx)
                 p['layers'].setdefault(arc, {}).setdefault(idx, set()).add(it.data(0, ROLE_LAYER))
-            elif kind in ('entry', 'centry', 'dseq', 'sfsnd'):
+            elif kind in ('entry', 'centry', 'dseq', 'sfsnd', 'sbent'):
                 arc = it.data(0, ROLE_ARC)
                 idx = it.data(0, ROLE_INDEX)
                 p['partial'].setdefault(arc, set()).add(idx)
@@ -2359,7 +2431,9 @@ class MainWindow(QMainWindow):
         for sk, p in per_sdat.items():
             # 3DS and DSE folders are keyed by name, DS archives by id
             obj = self._sdats[sk][1]
-            if isinstance(obj, SdfdArchive):
+            if isinstance(obj, SbinArchive):
+                arc_kind = 'sbin'
+            elif isinstance(obj, SdfdArchive):
                 arc_kind = 'sdfd'
             elif isinstance(obj, DseArchive):
                 arc_kind = 'dse'
@@ -2395,6 +2469,10 @@ class MainWindow(QMainWindow):
         """Opens the export dialog for every loaded archive, folder and sound set."""
         jobs = []
         for sk, (_label, sdat) in self._sdats.items():
+            if isinstance(sdat, SbinArchive):
+                for folder in sdat.folders:
+                    jobs.append((sk, 'sbin', folder, None, None))
+                continue
             if isinstance(sdat, SdfdArchive):
                 for folder in sdat.folders:
                     jobs.append((sk, 'sdfd', folder, None, None))

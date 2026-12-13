@@ -11,6 +11,7 @@ use crate::dse::archive::{Archive as DseArchive, Entry as DseEntry};
 use crate::dse::smdl::Event;
 use crate::lle::render::LleRenderer;
 use crate::pytext::{repr_bytes, unpack_short};
+use crate::sbin::archive::SbinArchive;
 use crate::sdat::sbnk::BankEntry;
 use crate::sdat::{cprims::cnv_scale, render::LiveRenderer, strm::Strm, ArchiveEntry, Sdat};
 use crate::sdfd::archive::{SdfdArchive, SdfdSound};
@@ -1299,6 +1300,73 @@ pub fn rip_sdfd_folder(
         Ok(last.unwrap_or_else(|| RenderResult::error(index, &sound.name(), sound.kind.to_string(), String::new())))
     })?;
     batch.finish(folder.to_string(), folder.to_string(), total, None)
+}
+
+/// Returns the kind of a bank file's entries for the manifest: a streamed file or a loaded bank.
+fn sbin_kind(streamed: bool) -> &'static str {
+    if streamed {
+        "stream"
+    } else {
+        "sample"
+    }
+}
+
+/// Decodes one entry of a bank file at its own rate, looping where the game's engine loops it.
+pub fn render_sbin_one(archive: &SbinArchive, file: usize, entry: usize, keep_audio: bool) -> (RenderResult, Option<Pcm>) {
+    let Some(bank) = archive.files.get(file) else {
+        return (RenderResult::error(entry, "", String::new(), "file index out of range".to_string()), None);
+    };
+    let name = bank.entry_name(entry);
+    let Some((samples, rate, marks)) = bank.pcm(entry) else {
+        return (RenderResult::error(entry, &name, String::new(), "entry index out of range".to_string()), None);
+    };
+    let frames = samples.len();
+    let loop_marks = marks.map(|(start, end)| (start as i64, end as i64));
+    let pcm = Pcm { rate, channels: vec![samples], loop_marks };
+    let peak = pcm.peak();
+    let per_second = f64::from(rate.max(1));
+    let mut res = RenderResult {
+        index: entry,
+        name,
+        status: status_of(frames, peak, loop_marks.is_some()),
+        bank_label: sbin_kind(bank.streamed).to_string(),
+        rate: Some(rate),
+        sample_rate: rate,
+        ..RenderResult::default()
+    };
+    res.duration = frames as f64 / per_second;
+    res.loop_start = loop_marks.map(|(start, _)| start as f64 / per_second);
+    res.loop_end = loop_marks.map(|(_, end)| end as f64 / per_second);
+    res.peak = peak;
+    if keep_audio {
+        res.audio = Some(pcm.stereo());
+    }
+    (res, Some(pcm))
+}
+
+/// Exports the entries of one bank file as WAV files and a manifest, the wanted entries only when given.
+pub fn rip_sbin_file(
+    archive: &SbinArchive,
+    file: usize,
+    out_root: &Path,
+    only: Option<&[usize]>,
+    progress: &mut dyn FnMut(usize, usize, &RenderResult),
+    should_cancel: &mut dyn FnMut() -> bool,
+) -> io::Result<Summary> {
+    let bank = archive.files.get(file).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file index out of range"))?;
+    let todo: Vec<usize> = (0..bank.entries.len()).filter(|index| only.is_none_or(|wanted| wanted.contains(index))).collect();
+    let total = todo.len();
+    let mut batch = Batch::open(out_root.join(sanitize(&bank.name)), progress, should_cancel)?;
+    run_entries(&mut batch, todo, |batch, entry| {
+        let (res, pcm) = render_sbin_one(archive, file, entry, false);
+        if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
+            batch.write(&format!("{}.wav", sanitize(&res.name)), &wav::encode(&pcm.interleaved(), 1, pcm.rate, wav_loops(pcm.loop_marks)))?;
+        }
+        let volume = bank.entries.get(entry).map(|header| i32::from(header.volume.min(127)));
+        batch.row(manifest_row(&res, &res.name, sbin_kind(bank.streamed), "", volume), res.status);
+        Ok(res)
+    })?;
+    batch.finish(bank.name.clone(), bank.name.clone(), total, None)
 }
 
 #[cfg(test)]
