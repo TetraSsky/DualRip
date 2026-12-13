@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
@@ -52,29 +51,36 @@ from .._core import (
     open_sdfd_rom,
     SbinArchive,
     SdfdArchive,
+    render_ctr_one,
+    render_dse_one,
+    render_one,
     render_sbin_one,
+    render_strm_one,
     sequence_variants,
     render_sdfd_one,
     render_sdfd_sample,
     parse_bank_map,
 )
 from . import audio
-from .dialogs import ExportDialog, SettingsDialog, load_recent_files, load_settings, save_recent_files
+from .fitscroll import FitScrollArea, fit_height
+from .dialogs import ChannelExportDialog, ExportDialog, SettingsDialog, load_recent_files, load_settings, save_recent_files, save_settings
 from .player import PlayerBar
+from .scope import ChannelPanel
 from .workers import (
     DSE_RATE,
     CtrLiveWorker,
-    CtrPreviewWorker,
     DseLiveWorker,
-    DsePreviewWorker,
     LiveWorker,
-    SdfdPreviewWorker,
-    StrmPreviewWorker,
+    PreviewWorker,
     layer_label,
     stream_layers,
 )
 
 CACHE_SIZE = 48
+# hardware voices of each console, the oscilloscope's grid in the voice view
+DS_VOICES = 16
+CTR_VOICES = 24
+BOTH_UNITS = ('voices', 'tracks')
 CACHE_MAX_BYTES = 256 * 1024 * 1024
 
 # tree title, sound title and folder prefix per SDFD sound kind
@@ -213,53 +219,6 @@ class InfoPanel(QFrame):
         for lbl in self.labels.values():
             lbl.setText('-')
 
-class FitScrollArea(QScrollArea):
-    """Vertical scroll area that sizes itself to its content height."""
-
-    def __init__(self, parent=None):
-        """Creates a scroll area that fits its width and sizes itself to its content height."""
-        super().__init__(parent)
-        self.setWidgetResizable(True)
-        self.setFrameShape(QFrame.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-        self.viewport().setBackgroundRole(QPalette.Window)
-        self.viewport().installEventFilter(self)
-
-    def content_height(self):
-        """Returns the content height at the current viewport width."""
-        w = self.widget()
-        width = self.viewport().width()
-        h = w.heightForWidth(width) if w.hasHeightForWidth() and width > 0 else -1
-        return h if h > 0 else w.sizeHint().height()
-
-    def fit(self):
-        """Updates the scroll range and preferred height after content changes."""
-        w = self.widget()
-        if w is not None:
-            # panels are invalidated first, which forces wrapped heights to be recomputed
-            for block in w.findChildren(InfoPanel):
-                block.layout().invalidate()
-                block.updateGeometry()
-            w.layout().invalidate()
-            w.setMinimumHeight(0)
-            w.setMinimumHeight(self.content_height())
-            self.updateGeometry()
-
-    def sizeHint(self):
-        """Returns the size hint with the height of the content."""
-        hint = super().sizeHint()
-        if self.widget() is not None:
-            hint.setHeight(self.content_height() + 2 * self.frameWidth())
-        return hint
-
-    def eventFilter(self, obj, event):
-        # a visible scroll bar narrows the viewport, which changes wrapped label heights
-        """Refits the content when the viewport width changes."""
-        if obj is self.viewport() and event.type() == QEvent.Resize and event.oldSize().width() != event.size().width():
-            self.fit()
-        return super().eventFilter(obj, event)
-
 class MainWindow(QMainWindow):
     """Main window that holds the loaded archives, the tree, the details panel and the player."""
 
@@ -279,6 +238,10 @@ class MainWindow(QMainWindow):
         self._resolvers = {} # (sdat_key, arc_id) to a BankResolver
         self._cache = OrderedDict() # (gen, sdat_key, arc_id, index, rate) to a RenderResult
         self._preview_worker = None
+        self._mixes = {} # channel view each cached whole render was mixed with, by cache key
+        self._preview_view = None # channel view of the whole render under way
+        self._remix_worker = None # worker rendering the playing sound again with a new mix
+        self._remix_wanted = False # the mix changed again while the remix worker runs
         self._preview_key = None
         self._playing_item = None
         self._item_index = {}
@@ -348,6 +311,10 @@ class MainWindow(QMainWindow):
         self.act_toggle_panel.setShortcut('Ctrl+D')
         self.act_toggle_panel.triggered.connect(self._toggle_right_panel)
         m_view.addAction(self.act_toggle_panel)
+        act_channels = QAction('&Channels', self)
+        act_channels.setShortcut('Ctrl+L')
+        act_channels.triggered.connect(lambda: self.channel_panel.set_open(not self.channel_panel.is_open()))
+        m_view.addAction(act_channels)
 
         m_help = self.menuBar().addMenu('&Help')
         act_about = QAction('&About DualRip', self)
@@ -400,7 +367,7 @@ class MainWindow(QMainWindow):
         rv.setContentsMargins(3, 6, 6, 6)
 
         # details of the selected item, followed by the banks a sequence uses
-        self.info_scroll = FitScrollArea(right)
+        self.info_scroll = FitScrollArea(right, self._info_floor)
         details = QWidget(self.info_scroll)
         dv = QVBoxLayout(details)
         dv.setContentsMargins(0, 0, 0, 0)
@@ -422,6 +389,14 @@ class MainWindow(QMainWindow):
         self.player.loaded_changed.connect(self._on_loaded_changed)
         self.player.setVisible(False)
         rv.addWidget(self.player)
+
+        # oscilloscope of the playing sound's channels, folded until opened
+        self.channel_panel = ChannelPanel(right)
+        self.channel_panel.set_open(load_settings()['channels_open'])
+        self.channel_panel.view_changed.connect(self._on_channels_changed)
+        self.channel_panel.export_requested.connect(self._export_channels)
+        self.channel_panel.setVisible(False)
+        rv.addWidget(self.channel_panel)
         rv.addStretch(1)
 
         note = QLabel(
@@ -463,6 +438,12 @@ class MainWindow(QMainWindow):
         self.statusBar().setStyleSheet('QStatusBar::item { border: none; }')
         self.statusBar().addWidget(self._render_status, 1)
         self._render_status.hide()
+
+    def _info_floor(self, width):
+        """Returns the height of the item's details and of its first bank, kept readable when the window is short."""
+        shown = [panel for panel in (self.info, *self.bank_panels) if not panel.isHidden()][:2]
+        spacing = self.info_scroll.widget().layout().spacing()
+        return sum(fit_height(panel, width) for panel in shown) + spacing * (len(shown) - 1)
 
     def _set_loaded(self, loaded):
         """Enables the loaded-only actions and shows the tree or the empty placeholder."""
@@ -717,6 +698,7 @@ class MainWindow(QMainWindow):
         self.info.clear()
         self._show_bank_panels([])
         self.player.setVisible(False)
+        self.channel_panel.setVisible(False)
 
     def _pick_sdats_from_rom(self, rom_path, sdats):
         """Shows a dialog listing the SDATs and returns the selected ones, or None."""
@@ -1526,6 +1508,7 @@ class MainWindow(QMainWindow):
         sdat = self._sdat_for(it)
         kind = it.data(0, ROLE_KIND)
         self.player.setVisible(kind in ('entry', 'seq', 'centry', 'cstrmlayer', 'dseq', 'strm', 'sfsnd', 'sfvar', 'sfinst', 'sbent'))
+        self._configure_channels(kind)
         for lbl in (self.lbl_bank, self.lbl_format, self.lbl_volume, self.lbl_duration, self.lbl_loop, self.lbl_status):
             lbl.setText('-')
         shown_banks = []
@@ -2090,11 +2073,11 @@ class MainWindow(QMainWindow):
                 return
             rate = self.settings['rate']
             variant = fvariant or 0
-            self._play_sdfd(fsk, farch, fsound.name, lambda a, s=fsound: render_sdfd_one(a, s, rate, variant=variant))
+            self._play_sdfd(fsk, farch, fsound.name, lambda a, ch, s=fsound: render_sdfd_one(a, s, rate, variant=variant, channels=ch))
             return
         barch, bsk, bentry = self._current_sbin_entry()
         if bentry is not None:
-            self._play_sdfd(bsk, barch, bentry.name, lambda a, f=bentry.file, k=bentry.index: render_sbin_one(a, f, k))
+            self._play_sdfd(bsk, barch, bentry.name, lambda a, ch, f=bentry.file, k=bentry.index: render_sbin_one(a, f, k, channels=ch))
             return
         it = self.tree.currentItem()
         if it is not None and it.data(0, ROLE_KIND) == 'sfinst':
@@ -2104,7 +2087,7 @@ class MainWindow(QMainWindow):
                 return
             block = it.data(0, ROLE_INDEX)
             sk = self._sdat_key_for(it)
-            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a: render_sdfd_sample(a, block, offset))
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_sdfd_sample(a, block, offset, channels=ch))
             return
         ssdat, ssk, stream_id, sname = self._current_stream()
         if stream_id is not None:
@@ -2147,12 +2130,7 @@ class MainWindow(QMainWindow):
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(name)
-        worker = StrmPreviewWorker(key, sdat, stream_id, name)
-        worker.done.connect(self._ctr_preview_done)
-        worker.failed.connect(self._preview_failed)
-        self._preview_worker = worker
-        self._preview_key = key
-        worker.start()
+        self._start_preview(key, lambda ch: render_strm_one(sdat, stream_id, name, channels=ch))
 
     def _play_ctr(self, archive, sk, sound):
         """Plays a 3DS CSAR sound from the cache, as a live sequence preview or as a one-shot render."""
@@ -2191,25 +2169,15 @@ class MainWindow(QMainWindow):
         audio.unload()
         label = sound.name if layer is None else f'{sound.name} {layer_label(archive, sound, layer)}'
         self._show_render_progress(label)
-        worker = CtrPreviewWorker(key, archive, sound, self.settings['rate'], layer)
-        worker.done.connect(self._ctr_preview_done)
-        worker.failed.connect(self._preview_failed)
-        self._preview_worker = worker
-        self._preview_key = key
-        worker.start()
+        rate = self.settings['rate']
+        self._start_preview(key, lambda ch: render_ctr_one(archive, sound, rate, layer=layer, channels=ch))
 
     def _play_ctr_live(self, archive, key, sound):
         """Starts the live preview of a 3DS sequence."""
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(sound.name)
-        worker = CtrLiveWorker(key, archive, sound, self.settings['rate'])
-        worker.meta.connect(self._ctr_live_meta)
-        worker.failed.connect(self._preview_failed)
-        self._preview_worker = worker
-        self._preview_key = key
-        self.player.begin_live(key, self.settings['rate'])
-        worker.start()
+        self._start_live(CtrLiveWorker(key, archive, sound, self.settings['rate']), self._ctr_live_meta, key, self.settings['rate'])
 
     def _ctr_live_meta(self, key, res):
         """Stores the result of a finished live 3DS preview and shows its length."""
@@ -2241,12 +2209,7 @@ class MainWindow(QMainWindow):
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(name)
-        worker = SdfdPreviewWorker(key, archive, render)
-        worker.done.connect(self._ctr_preview_done)
-        worker.failed.connect(self._preview_failed)
-        self._preview_worker = worker
-        self._preview_key = key
-        worker.start()
+        self._start_preview(key, lambda ch: render(archive, ch))
 
     def _play_dse(self, archive, sk, entry):
         """Plays a DSE sound from the cache, as a live sequence preview or as a one-shot decode."""
@@ -2270,25 +2233,14 @@ class MainWindow(QMainWindow):
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(entry.name)
-        worker = DsePreviewWorker(key, archive, entry)
-        worker.done.connect(self._ctr_preview_done)
-        worker.failed.connect(self._preview_failed)
-        self._preview_worker = worker
-        self._preview_key = key
-        worker.start()
+        self._start_preview(key, lambda ch: render_dse_one(archive, entry, DSE_RATE, channels=ch))
 
     def _play_dse_live(self, archive, key, entry):
         """Starts the live preview of a DSE sequence."""
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(entry.name)
-        worker = DseLiveWorker(key, archive, entry)
-        worker.meta.connect(self._dse_live_meta)
-        worker.failed.connect(self._preview_failed)
-        self._preview_worker = worker
-        self._preview_key = key
-        self.player.begin_live(key, DSE_RATE)
-        worker.start()
+        self._start_live(DseLiveWorker(key, archive, entry), self._dse_live_meta, key, DSE_RATE)
 
     def _dse_live_meta(self, key, res):
         """Stores the result of a finished live DSE preview and shows its length."""
@@ -2313,6 +2265,7 @@ class MainWindow(QMainWindow):
         self._finish_preview_worker()
         self._preview_key = None
         self._cache[key] = res
+        self._mixes[key] = self._preview_view
         self._cache.move_to_end(key)
         self._evict_cache()
         if self._current_key() == key:
@@ -2335,12 +2288,142 @@ class MainWindow(QMainWindow):
         audio.unload()
         self._show_render_progress(entry.name)
         worker = LiveWorker(key, sdat, seqarc, entry, self.settings['rate'], self._resolver(sdat, sk, seqarc), variant=key[-1])
-        worker.meta.connect(self._music_meta)
+        self._start_live(worker, self._music_meta, key, self.settings['rate'])
+
+    def _start_preview(self, key, render):
+        """Starts rendering a sound whole for the preview, render taking the channel view the panel shows."""
+        view = self._render_channels()
+        self._preview_view = view
+        worker = PreviewWorker(key, lambda: render(view))
+        worker.done.connect(self._ctr_preview_done)
         worker.failed.connect(self._preview_failed)
         self._preview_worker = worker
         self._preview_key = key
-        self.player.begin_live(key, self.settings['rate'])
         worker.start()
+
+    def _render_channels(self):
+        """Returns the channel view a render takes, (unit, muted) while the panel is open, else None."""
+        unit, muted = self.channel_panel.view()
+        return None if unit is None or not self.channel_panel.isVisible() else (unit, muted)
+
+    def _start_live(self, worker, on_meta, key, rate):
+        """Starts a live preview worker with the channel view the panel shows."""
+        worker.meta.connect(on_meta)
+        worker.failed.connect(self._preview_failed)
+        worker.use_channels(*self.channel_panel.view())
+        self._preview_worker = worker
+        self._preview_key = key
+        self.player.begin_live(key, rate)
+        worker.start()
+
+    def _channel_layout(self, kind):
+        """Returns the voice count and units of the current sound's channels, None for an item without sound.
+
+        Sequences show the console's voices, and their tracks when the voices are known to play for them.
+        A sound played from its file shows the file's channels, growing as they are heard.
+        """
+        if kind in ('entry', 'seq'):
+            return DS_VOICES, BOTH_UNITS
+        if kind in ('centry', 'cstrmlayer'):
+            arch, _sk, sound = self._current_ctr_sound()
+            label = arch.kind_label(sound)
+            if label == 'seq':
+                # the game's driver ties no voice to a track
+                return CTR_VOICES, ('voices',) if arch.may_use_driver() else BOTH_UNITS
+            return 0, ('voices',)
+        if kind == 'dseq':
+            _arch, _sk, entry = self._current_dse_sound()
+            # the sequencer gives its voices no hardware channel, only tracks
+            return (0, ('voices',)) if entry.kind == 'stream' else (0, ('tracks',))
+        if kind in ('sfsnd', 'sfvar'):
+            return DS_VOICES, ('voices',)
+        if kind in ('strm', 'sfinst', 'sbent'):
+            return 0, ('voices',)
+        return None
+
+    def _configure_channels(self, kind):
+        """Shows the channel panel for a sound whose channels can be seen, with its voice count and units."""
+        layout = self._channel_layout(kind)
+        self.channel_panel.setVisible(layout is not None)
+        if layout is not None:
+            self.channel_panel.configure(*layout)
+
+    def _whole_render(self):
+        """Returns the name of the current sound, its render rate and a function rendering it whole with a channel view, or None."""
+        rate = self.settings['rate']
+        arch, _sk, sound = self._current_ctr_sound()
+        if sound is not None:
+            layer = self._current_ctr_layer()
+            return sound.name, rate, lambda ch: render_ctr_one(arch, sound, rate, layer=layer, channels=ch)
+        darch, _dsk, dentry = self._current_dse_sound()
+        if dentry is not None:
+            return dentry.name, DSE_RATE, lambda ch: render_dse_one(darch, dentry, DSE_RATE, channels=ch)
+        farch, _fsk, fsound, fvariant = self._current_sdfd_sound()
+        if fsound is not None:
+            return fsound.name, rate, lambda ch: render_sdfd_one(farch, fsound, rate, variant=fvariant or 0, channels=ch)
+        barch, _bsk, bentry = self._current_sbin_entry()
+        if bentry is not None:
+            return bentry.name, rate, lambda ch: render_sbin_one(barch, bentry.file, bentry.index, channels=ch)
+        ssdat, _ssk, stream_id, sname = self._current_stream()
+        if stream_id is not None:
+            return sname, rate, lambda ch: render_strm_one(ssdat, stream_id, sname, channels=ch)
+        sdat, sk, seqarc, entry = self._current_playable()
+        if entry is not None and sdat is not None:
+            resolver = self._resolver(sdat, sk, seqarc)
+            variant = self._current_ds_variant()
+            return entry.name, rate, lambda ch: render_one(sdat, seqarc, entry, rate, resolver, variant=variant, channels=ch)
+        return None
+
+    def _export_channels(self, unit):
+        """Opens the export dialog writing one file per channel of the current sound."""
+        found = self._whole_render()
+        if found is None:
+            return
+        self._stop_for_export()
+        ChannelExportDialog(*found, unit, self).exec()
+
+    def _on_channels_changed(self, unit, muted):
+        """Remembers whether the panel is open and gives the playing preview its new mix."""
+        save_settings({'channels_open': unit is not None})
+        worker = self._preview_worker
+        if worker is not None and hasattr(worker, 'set_channels'):
+            worker.set_channels(unit, muted)
+            return
+        self._remix_whole()
+
+    def _remix_whole(self):
+        """Renders the loaded sound again with the panel's mix in the background, the playing buffer swapped for it once done.
+
+        A change made while a remix runs waits for it, then the latest mix renders, so fast clicks never queue renders.
+        """
+        if self._remix_worker is not None:
+            self._remix_wanted = True
+            return
+        key = self._current_key()
+        found = self._whole_render()
+        view = self._render_channels()
+        if key is None or found is None or self.player.loaded_key != key or self._mixes.get(key) == view:
+            return
+        render = found[2]
+        worker = PreviewWorker(key, lambda: (view, render(view)))
+        worker.done.connect(self._remix_done)
+        worker.failed.connect(self._remix_done)
+        self._remix_worker = worker
+        worker.start()
+
+    def _remix_done(self, key, found):
+        """Swaps the playing buffer for the new mix when the same sound is still loaded, then renders a mix asked meanwhile."""
+        worker, self._remix_worker = self._remix_worker, None
+        if worker is not None:
+            worker.wait()
+        if isinstance(found, tuple) and self.player.loaded_key == key:
+            view, res = found
+            if res.audio is not None and audio.replace(res.audio, res.taps, res.owners, res.taps_step):
+                self._cache[key] = res
+                self._mixes[key] = view
+        if self._remix_wanted:
+            self._remix_wanted = False
+            self._remix_whole()
 
     def _music_meta(self, key, res):
         """Stores the result of a finished live music preview and shows its length."""
@@ -2367,6 +2450,11 @@ class MainWindow(QMainWindow):
             worker.cancel()
             worker.wait()
 
+    def _stop_for_export(self):
+        """Stops the preview, the export dialog taking the machine until it closes."""
+        self._cancel_preview()
+        self.player.clear()
+
     def _finish_preview_worker(self):
         """Waits for the running preview worker to end and forgets it."""
         worker, self._preview_worker = self._preview_worker, None
@@ -2378,6 +2466,8 @@ class MainWindow(QMainWindow):
         """Loads a render result into the player and reports whether playback started."""
         if self.player.load_result(key, res, res.rate or self.settings['rate']):
             self.statusBar().showMessage(f'{res.name}: {res.duration:.2f}s')
+            # a render cached with another mix plays while the panel's mix renders
+            self._remix_whole()
             return True
         self.statusBar().showMessage('Playback unavailable (sounddevice missing or no audio output device).')
         return False
@@ -2390,6 +2480,7 @@ class MainWindow(QMainWindow):
 
         while len(self._cache) > CACHE_SIZE or (len(self._cache) > 1 and total_bytes() > CACHE_MAX_BYTES):
             self._cache.popitem(last=False)
+        self._mixes = {key: view for key, view in self._mixes.items() if key in self._cache}
 
     def _preview_failed(self, key, msg):
         """Reports a failed preview and clears the player."""
@@ -2524,6 +2615,7 @@ class MainWindow(QMainWindow):
     def _open_export(self, jobs):
         """Opens the export dialog for the given jobs."""
         self.settings = load_settings()
+        self._stop_for_export()
         dlg = ExportDialog(self._sdats, jobs, self.settings['rate'], self._override_map(), self)
         dlg.exec()
 

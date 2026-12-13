@@ -1,6 +1,7 @@
 //! The DSP audio frames, computed from the shared memory protocol.
 
 use super::tables::{LIMITER, TAPS};
+use crate::channels::{Channels, Owner};
 use crate::lle::cpu::CpuResult;
 use crate::lle::driver::Mem;
 use crate::period::{first_logged, nearest_logged};
@@ -639,6 +640,8 @@ pub struct HleDsp {
     mixer_enabled: [bool; 2],
     output_format: u32,
     clipping: u32,
+    /// Channel view of the mix by source: taps of each source and the ones muted, None for the plain mix.
+    pub channels: Option<Channels>,
 }
 
 impl Default for HleDsp {
@@ -653,6 +656,7 @@ impl Default for HleDsp {
             mixer_enabled: [false; 2],
             output_format: 1,
             clipping: 1,
+            channels: None,
         }
     }
 }
@@ -718,7 +722,12 @@ impl HleDsp {
             let st = s.status();
             mem.write(stat + STATUS_BYTES * i as u32, &st)?;
         }
-        for s in self.sources.iter_mut() {
+        if let Some(view) = self.channels.as_mut() {
+            view.begin(FRAME);
+        }
+        for (index, s) in self.sources.iter_mut().enumerate() {
+            // with a channel view, each source is mixed apart first to be tapped
+            let mut alone = self.channels.as_ref().map(|_| vec![vec![[0i64; 4]; FRAME]; 3]);
             if s.enabled {
                 if let Some(frame) = &s.frame {
                     let prev = s.prev_gain.unwrap_or(s.gain);
@@ -735,11 +744,28 @@ impl HleDsp {
                         // the gain moves linearly from last frame's value to the new one across the frame
                         for (j, &(l, rr)) in frame.iter().enumerate() {
                             let t = (j + 1) as f64 / FRAME as f64;
-                            let q = &mut mixes[k][j];
+                            let q = match alone.as_mut() {
+                                Some(alone) => &mut alone[k][j],
+                                None => &mut mixes[k][j],
+                            };
                             q[0] += ((p0 + (n0 - p0) * t) * l as f64) as i64;
                             q[1] += ((p1 + (n1 - p1) * t) * rr as f64) as i64;
                             q[2] += ((p2 + (n2 - p2) * t) * l as f64) as i64;
                             q[3] += ((p3 + (n3 - p3) * t) * rr as f64) as i64;
+                        }
+                    }
+                }
+            }
+            if let (Some(alone), Some(view)) = (alone, self.channels.as_mut()) {
+                // the source's share of the main bus is what its scope shows
+                let left: Vec<i64> = alone[0].iter().map(|q| q[0] + q[2]).collect();
+                let right: Vec<i64> = alone[0].iter().map(|q| q[1] + q[3]).collect();
+                if view.take(index, Owner::default(), &left, &right) {
+                    for (mix, part) in mixes.iter_mut().zip(&alone) {
+                        for (q, p) in mix.iter_mut().zip(part) {
+                            for c in 0..4 {
+                                q[c] += p[c];
+                            }
                         }
                     }
                 }

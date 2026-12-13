@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 from .._core import parse_bank_map
-from .workers import BatchWorker, layer_label, stream_layers as _stream_layers
+from .workers import BatchWorker, ChannelExportWorker, layer_label, stream_layers as _stream_layers
 
 RATES = ('32728', '44100', '48000') # presets, the combo box stays editable
 RATE_MIN, RATE_MAX = 8000, 192000
@@ -68,6 +68,7 @@ def load_settings():
         'group_all': s.value('group_all', False, type=bool),
         'stream_mode': mode if (mode := s.value('stream_mode')) in STREAM_MODES else next(iter(STREAM_MODES)),
         'export_format': fmt if (fmt := s.value('export_format')) in EXPORT_FORMATS else next(iter(EXPORT_FORMATS)),
+        'channels_open': s.value('channels_open', False, type=bool),
     }
 
 def save_settings(values):
@@ -216,11 +217,11 @@ class ExportDialog(QDialog):
         settings = load_settings()
         self._mode = settings['stream_mode']
         self._format = settings['export_format']
+        self._group_all = bool(settings.get('group_all'))
 
         lay = QVBoxLayout(self)
 
-        total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in jobs)
-        self.lbl_summary = QLabel(f'{total} items from {len(jobs)} group(s), {rate} Hz')
+        self.lbl_summary = QLabel(self._summary())
         lay.addWidget(self.lbl_summary)
 
         row = QHBoxLayout()
@@ -233,21 +234,7 @@ class ExportDialog(QDialog):
         row.addWidget(btn_browse)
         lay.addLayout(row)
 
-        mode_row = QHBoxLayout()
-        self.cb_mode = QComboBox()
-        for value, label in STREAM_MODES.items():
-            self.cb_mode.addItem(label, value)
-        idx = max(self.cb_mode.findData(self._mode), 0)
-        self.cb_mode.setCurrentIndex(idx)
-        self.cb_mode.currentIndexChanged.connect(self._mode_changed)
-        mode_row.addWidget(QLabel('Multi-channel streams'))
-        mode_row.addWidget(self.cb_mode, 1)
-        lay.addLayout(mode_row)
-
-        self.chk_groups = QCheckBox('Write one file per group variant when a sound is ambiguous')
-        self.chk_groups.setChecked(bool(settings.get('group_all')))
-        self.chk_groups.toggled.connect(self._groups_toggled)
-        lay.addWidget(self.chk_groups)
+        self._add_options(lay)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -279,6 +266,29 @@ class ExportDialog(QDialog):
         btns.addWidget(self.btn_export)
         btns.addWidget(self.btn_cancel)
         lay.addLayout(btns)
+
+    def _summary(self):
+        """Returns the line counting the files the export writes."""
+        total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in self._jobs)
+        return f'{total} items from {len(self._jobs)} group(s), {self._rate} Hz'
+
+    def _add_options(self, lay):
+        """Adds the stream mode and group variant options of a batch."""
+        mode_row = QHBoxLayout()
+        self.cb_mode = QComboBox()
+        for value, label in STREAM_MODES.items():
+            self.cb_mode.addItem(label, value)
+        idx = max(self.cb_mode.findData(self._mode), 0)
+        self.cb_mode.setCurrentIndex(idx)
+        self.cb_mode.currentIndexChanged.connect(self._mode_changed)
+        mode_row.addWidget(QLabel('Multi-channel streams'))
+        mode_row.addWidget(self.cb_mode, 1)
+        lay.addLayout(mode_row)
+
+        self.chk_groups = QCheckBox('Write one file per group variant when a sound is ambiguous')
+        self.chk_groups.setChecked(self._group_all)
+        self.chk_groups.toggled.connect(self._groups_toggled)
+        lay.addWidget(self.chk_groups)
 
     def _sdat(self, sk):
         """Return the SdatFile stored under key sk."""
@@ -391,8 +401,7 @@ class ExportDialog(QDialog):
         """Update the item count and the plan for the selected stream mode."""
         self._mode = self.cb_mode.currentData()
         save_settings({'stream_mode': self._mode})
-        total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in self._jobs)
-        self.lbl_summary.setText(f'{total} items from {len(self._jobs)} group(s), {self._rate} Hz')
+        self.lbl_summary.setText(self._summary())
         self.log.clear()
         self._plan()
 
@@ -406,7 +415,7 @@ class ExportDialog(QDialog):
         self._cancelled = False
         self.btn_export.setEnabled(False)
         self.ed_out.setEnabled(False)
-        self.cb_mode.setEnabled(False)
+        self._lock_options()
         self.progress.setVisible(True)
         self.progress.setMaximum(0)
         self.progress.setValue(0)
@@ -414,7 +423,20 @@ class ExportDialog(QDialog):
         self._tick.start()
         self._show_time()
         self.log.appendPlainText(f'Exporting to {out}')
-        self._worker = BatchWorker(
+        self._worker = self._new_worker(out)
+        self._worker.batch_progress.connect(self._on_progress)
+        self._worker.batch_done.connect(self._on_done)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.start()
+
+    def _lock_options(self):
+        """Freezes the options while the export runs."""
+        self.cb_mode.setEnabled(False)
+        self.chk_groups.setEnabled(False)
+
+    def _new_worker(self, out):
+        """Returns the worker writing the batch to the output folder."""
+        worker = BatchWorker(
             self._sdats,
             self._jobs,
             out,
@@ -424,11 +446,8 @@ class ExportDialog(QDialog):
             self.chk_groups.isChecked(),
             audio_format=self._format,
         )
-        self._worker.batch_progress.connect(self._on_progress)
-        self._worker.archive_done.connect(self._on_archive_done)
-        self._worker.batch_done.connect(self._on_done)
-        self._worker.failed.connect(self._on_failed)
-        self._worker.start()
+        worker.archive_done.connect(self._on_archive_done)
+        return worker
 
     def _on_progress(self, done, total, res):
         """Logs one finished item and updates the progress bar."""
@@ -440,7 +459,7 @@ class ExportDialog(QDialog):
         if res.status in ('ok', 'loop'):
             extra = f'{res.duration:7.2f}s'
             if res.loop_start is not None:
-                extra += f'loop {res.loop_start:.3f}-{res.loop_end:.3f}s'
+                extra += f' loop {res.loop_start:.3f}-{res.loop_end:.3f}s'
             line = f'[{res.index:3d}] {res.name:44s} {res.status:5s} {extra}'
         elif res.status == 'error':
             line = f'[{res.index:3d}] {res.name:44s} ERROR {res.error}'
@@ -518,3 +537,41 @@ class ExportDialog(QDialog):
             self._cancelled = True
             self._worker.cancel()
         event.accept()
+
+
+class ChannelExportDialog(ExportDialog):
+    """Export dialog writing one file per channel of one sound, each with only that channel in the mix."""
+
+    def __init__(self, name, rate, render, unit, parent=None):
+        """Builds the dialog for a sound's name, its render rate, a function rendering it whole with a channel view and the unit."""
+        self._name = name
+        self._render = render
+        self._unit = unit
+        super().__init__({}, [], rate, None, parent)
+        self.setWindowTitle('Export channels')
+
+    def _noun(self):
+        """Returns what one file holds, a voice or a track."""
+        return 'voice' if self._unit == 'voices' else 'track'
+
+    def _summary(self):
+        """Returns the line saying what the export writes."""
+        return f'{self._name}: one file per {self._noun()} heard, {self._rate} Hz'
+
+    def _add_options(self, lay):
+        """Adds no option, the channels of one sound have none."""
+
+    def _lock_options(self):
+        """Has no option to freeze."""
+
+    def _plan(self):
+        """Writes what the export does to the log."""
+        self.log.appendPlainText('Export :')
+        self.log.appendPlainText(f'{self._name} - one file per {self._noun()} heard, each with only that {self._noun()} in the mix')
+        self.log.appendPlainText(f'File format: {EXPORT_FORMATS[self._format]}')
+        self.log.appendPlainText('')
+
+    def _new_worker(self, out):
+        """Returns the worker writing the channel files to a folder named after the sound and the unit."""
+        safe = ''.join(c if c.isalnum() or c in '-_' else '_' for c in self._name)
+        return ChannelExportWorker(self._render, self._rate, self._unit, safe, os.path.join(out, f'{safe}_{self._unit}'), self._format)

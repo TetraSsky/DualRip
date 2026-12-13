@@ -1,5 +1,6 @@
 //! Renders a SREQ request the way the game's sound system plays it: chain, region choice, gains, pan, pitch and envelopes.
 
+use crate::channels::{is_muted, recording_step, Owner, Recorded};
 use crate::ctr::sndtable::{BankRegion, CurveSet, DirectionSet, Request, RequestTable, WaveBank, REQUEST_SOUND};
 use crate::dse::Error;
 use crate::lle3ds::dsp::FRAME;
@@ -344,6 +345,7 @@ fn play(voice: &Voice, wave: &Wave, rate: f64, left: &mut Vec<f64>, right: &mut 
 }
 
 /// Returns the left and right channels of one request and its chain at rate, the variant choosing the draw of each drawing request.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     table: &RequestTable,
     position: usize,
@@ -352,9 +354,12 @@ pub fn render(
     variant: usize,
     rate: f64,
     wave_of: &mut dyn FnMut(&str) -> Result<Wave, Error>,
-) -> Result<(Vec<i16>, Vec<i16>), Error> {
+    muted: Option<&[bool]>,
+) -> Result<Heard, Error> {
     let mut left: Vec<f64> = Vec::new();
     let mut right: Vec<f64> = Vec::new();
+    // with muted flags, each region played is a channel, mixed apart first to be tapped
+    let mut voices: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
     for (link, request) in chain(table, position).into_iter().enumerate() {
         if request.kind != REQUEST_SOUND {
             continue;
@@ -378,12 +383,40 @@ pub fn render(
             if wave.looping {
                 return Err(Error::Text(format!("wave {} loops until the game stops it", voice.wave)));
             }
-            play(&voice, &wave, rate, &mut left, &mut right);
+            if muted.is_some() {
+                let (mut alone_left, mut alone_right) = (Vec::new(), Vec::new());
+                play(&voice, &wave, rate, &mut alone_left, &mut alone_right);
+                voices.push((alone_left, alone_right));
+            } else {
+                play(&voice, &wave, rate, &mut left, &mut right);
+            }
         }
     }
+    let taps = muted.map(|muted| {
+        let length = voices.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
+        left.resize(length, 0.0);
+        right.resize(length, 0.0);
+        let mut taps = Recorded::new(recording_step(rate as u32));
+        for (number, (mut alone_left, mut alone_right)) in voices.into_iter().enumerate() {
+            alone_left.resize(length, 0.0);
+            alone_right.resize(length, 0.0);
+            taps.add(number, Owner::default(), &alone_left, &alone_right);
+            if !is_muted(muted, number) {
+                for at in 0..length {
+                    left[at] += alone_left[at];
+                    right[at] += alone_right[at];
+                }
+            }
+        }
+        taps.even();
+        taps
+    });
     let clip = |values: &[f64]| -> Vec<i16> { values.iter().map(|&value| value.round().clamp(-32768.0, 32767.0) as i16).collect() };
-    Ok((clip(&left), clip(&right)))
+    Ok((clip(&left), clip(&right), taps))
 }
+
+/// A rendered request: its left and right samples, and the taps of each region played when muted flags were given.
+pub type Heard = (Vec<i16>, Vec<i16>, Option<Recorded>);
 
 #[cfg(test)]
 mod tests {
@@ -445,7 +478,7 @@ mod tests {
         let bank = bank();
         let table = RequestTable { requests: vec![request(1, 0xFFFF)], banks: Vec::new() };
         let mut wave_of = |_: &str| -> Result<Wave, Error> { Ok(Wave { channels: vec![vec![1000; 320]], rate: DSP_RATE, looping: false }) };
-        let (left, right) = render(&table, 0, &[Some(&bank)], GainSets::default(), 0, f64::from(DSP_RATE), &mut wave_of).unwrap();
+        let (left, right, _) = render(&table, 0, &[Some(&bank)], GainSets::default(), 0, f64::from(DSP_RATE), &mut wave_of, None).unwrap();
         // two regions play together, each at half gain per side
         assert_eq!((left[10], right[10]), (1000, 1000));
         assert_eq!(left.len(), 320);

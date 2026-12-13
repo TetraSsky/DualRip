@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::channels::{file_channels, is_muted, recording_step, Channels, Recorded, Unit};
 use crate::choices::{choices, Choices, Forced, Format};
 use crate::ctr::arcfile::{self, Member};
 use crate::ctr::cbnk::Region;
@@ -136,6 +137,8 @@ pub struct Rendered {
     pub native_rate: u32,
     pub channels: Vec<Vec<i16>>,
     pub loop_points: Option<(u32, u32)>,
+    /// Taps of each voice or file channel over the render, when the archive has a channel view.
+    pub taps: Option<Recorded>,
 }
 
 /// Bank lookup of one sequenced sound, keeping the first error the lookups hit and counting the note requests.
@@ -222,6 +225,8 @@ pub struct CtrArchive {
     learnt: bool,
     /// Random choices of each sequence read so far, by sound index, shared with the readers.
     choices: Arc<Mutex<HashMap<usize, Arc<Choices>>>>,
+    /// Unit and muted channels the next renders tap and leave out, None for the plain mix.
+    pub view: Option<Channels>,
 }
 
 impl CtrArchive {
@@ -266,6 +271,7 @@ impl CtrArchive {
             variants,
             learnt: false,
             choices: Arc::default(),
+            view: None,
         }
     }
 
@@ -415,6 +421,7 @@ impl CtrArchive {
             variants: HashMap::new(),
             learnt: false,
             choices: Arc::default(),
+            view: None,
         }
     }
 
@@ -515,6 +522,7 @@ impl CtrArchive {
             variants: HashMap::new(),
             learnt: false,
             choices: Arc::default(),
+            view: None,
         }
     }
 
@@ -559,6 +567,7 @@ impl CtrArchive {
             variants: self.variants.clone(),
             learnt: true,
             choices: self.choices.clone(),
+            view: None,
         }
     }
 
@@ -824,7 +833,9 @@ impl CtrArchive {
     fn render_lle(&mut self, sound: &Sound, forced: &[Forced]) -> Option<Rendered> {
         self.driver.as_ref()?.get()?.lock().unwrap().addresses.as_ref()?;
         self.learn_driver();
-        self.render_lle_for(sound, false, forced)
+        // the driver's voices take no known track, so its view is by voice
+        let view = self.view.as_ref().map(|v| Channels::recording(Unit::Voices, v.muted.clone(), recording_step(crate::lle3ds::RATE)));
+        self.render_lle_for(sound, false, forced, view)
     }
 
     /// Plays the archive's sequences in index order to learn the driver's timing.
@@ -842,12 +853,12 @@ impl CtrArchive {
                 Some(program) if program.lock().unwrap().knows_driver() => return,
                 Some(_) => {}
             }
-            let _ = self.render_lle_for(sound, true, &[]);
+            let _ = self.render_lle_for(sound, true, &[], None);
         }
     }
 
     /// Renders one sequence with the game's own driver, or None when the driver cannot render it.
-    fn render_lle_for(&mut self, sound: &Sound, learn: bool, forced: &[Forced]) -> Option<Rendered> {
+    fn render_lle_for(&mut self, sound: &Sound, learn: bool, forced: &[Forced], view: Option<Channels>) -> Option<Rendered> {
         let csar = self.csar.clone()?;
         if self.files.is_none() {
             self.files = Some(crate::lle3ds::SoundFiles::new(&self.groups));
@@ -858,11 +869,12 @@ impl CtrArchive {
         let driver = self.driver.clone()?;
         let program = driver.get()?;
         let mut program = program.lock().unwrap();
-        let (pcm, marks, _looped) = program.render(sound.index as u32, csar.data(), &groups, &files, 2.0, learn, forced.to_vec()).ok()?;
+        let ((pcm, marks, _looped), taps) =
+            program.render(sound.index as u32, csar.data(), &groups, &files, 2.0, learn, forced.to_vec(), view).ok()?;
         let left: Vec<i16> = pcm.iter().step_by(2).copied().collect();
         let right: Vec<i16> = pcm.iter().skip(1).step_by(2).copied().collect();
         let loop_points = marks.map(|(start, end)| (start as u32, end as u32));
-        Some(Rendered { native_rate: crate::lle3ds::RATE, channels: vec![left, right], loop_points })
+        Some(Rendered { native_rate: crate::lle3ds::RATE, channels: vec![left, right], loop_points, taps })
     }
 
     /// Renders one sequence with the engine, recording its empty body and note counts in stats.
@@ -889,6 +901,7 @@ impl CtrArchive {
             2,
             i32::from(sound.volume.unwrap_or(127)),
             forced.to_vec(),
+            self.view.as_ref().map(|v| Channels::recording(v.unit, v.muted.clone(), recording_step(rate as u32))),
         );
         if let Some(error) = bank.error.lock().unwrap().take() {
             return Err(error);
@@ -901,7 +914,7 @@ impl CtrArchive {
             }
         }
         let loop_points = rendered.loop_marks.map(|(start, end)| (start.max(0) as u32, end.max(0) as u32));
-        Ok(Rendered { native_rate: rate as u32, channels: vec![rendered.left, rendered.right], loop_points })
+        Ok(Rendered { native_rate: rate as u32, channels: vec![rendered.left, rendered.right], loop_points, taps: rendered.taps })
     }
 
     /// Returns the channels, native rate and loop points of one sound rendered at rate, with the render's counts in stats.
@@ -911,23 +924,32 @@ impl CtrArchive {
                 let data = self.stream_bytes(sound)?;
                 let (info, channels) = cstm::decode_stream(&data)?;
                 let loop_points = if info.loop_flag != 0 { Some((info.loop_start, info.sample_count)) } else { None };
-                let channels = match layer {
+                let mut channels: Vec<Vec<i16>> = match layer {
                     Some(index) => channels.iter().skip(index * 2).take(2).cloned().collect(),
                     None => channels,
                 };
-                Ok(Rendered { native_rate: info.sample_rate, channels, loop_points })
+                let taps = self.view.as_ref().map(|v| file_channels(&mut channels, &v.muted, recording_step(info.sample_rate)));
+                Ok(Rendered { native_rate: info.sample_rate, channels, loop_points, taps })
             }
             "evt" => {
                 let (Some(set), Some(WwiseItem::Event(event))) = (self.wwise.clone(), sound.wwise) else { return Err(Error::Truncated) };
                 let mut read = |path: &str, offset: u64, size: usize| self.read_range(path, offset, size);
-                let mixed = set.render_event(event, layer.unwrap_or(0), &mut read)?;
-                Ok(Rendered { native_rate: crate::wwise::mix::OUTPUT_RATE, channels: vec![mixed.left, mixed.right], loop_points: mixed.loop_points })
+                let muted = self.view.as_ref().map(|v| v.muted.clone());
+                let mixed = set.render_event(event, layer.unwrap_or(0), &mut read, muted.as_deref())?;
+                Ok(Rendered {
+                    native_rate: crate::wwise::mix::OUTPUT_RATE,
+                    channels: vec![mixed.left, mixed.right],
+                    loop_points: mixed.loop_points,
+                    taps: mixed.taps,
+                })
             }
             "wem" => {
                 let data = self.wwise_media(sound)?;
                 let wem = crate::wwise::wem::Wem::parse(&data)?;
                 let Some(WwiseItem::Media(_, media)) = sound.wwise else { return Err(Error::Truncated) };
-                Ok(Rendered { native_rate: wem.rate, channels: wem.decode(&data, media.layout()), loop_points: None })
+                let mut channels = wem.decode(&data, media.layout());
+                let taps = self.view.as_ref().map(|v| file_channels(&mut channels, &v.muted, recording_step(wem.rate)));
+                Ok(Rendered { native_rate: wem.rate, channels, loop_points: None, taps })
             }
             "req" => {
                 let place = sound.request.ok_or(Error::Truncated)?;
@@ -943,8 +965,10 @@ impl CtrArchive {
                     let (info, channels) = cstm::decode_stream(&self.stream_bytes(wave)?)?;
                     Ok(Wave { channels, rate: info.sample_rate, looping: info.loop_flag != 0 })
                 };
-                let (left, right) = request::render(table, place.position, &banks, sets, layer.unwrap_or(0), rate, &mut wave_of)?;
-                Ok(Rendered { native_rate: rate as u32, channels: vec![left, right], loop_points: None })
+                let muted = self.view.as_ref().map(|v| v.muted.clone());
+                let (left, right, taps) =
+                    request::render(table, place.position, &banks, sets, layer.unwrap_or(0), rate, &mut wave_of, muted.as_deref())?;
+                Ok(Rendered { native_rate: rate as u32, channels: vec![left, right], loop_points: None, taps })
             }
             "seq" => {
                 // a variant forces the values of the sequence's random choices
@@ -981,7 +1005,17 @@ impl CtrArchive {
                     return Err(error);
                 }
                 let (left, right) = rendered?;
-                Ok(Rendered { native_rate: rate as u32, channels: vec![left, right], loop_points: None })
+                // a wave sound plays one wave, its only channel
+                let mut channels = vec![left, right];
+                let taps = self.view.as_ref().map(|v| {
+                    let mut mono = vec![channels[0].iter().zip(&channels[1]).map(|(&l, &r)| ((i32::from(l) + i32::from(r)) / 2) as i16).collect()];
+                    let taps = file_channels(&mut mono, &[], recording_step(rate as u32));
+                    if is_muted(&v.muted, 0) {
+                        channels.iter_mut().for_each(|c| c.iter_mut().for_each(|value| *value = 0));
+                    }
+                    taps
+                });
+                Ok(Rendered { native_rate: rate as u32, channels, loop_points: None, taps })
             }
         }
     }

@@ -1,5 +1,6 @@
 //! Mixes the voices of a Wwise plan to stereo samples.
 
+use crate::channels::{is_muted, recording_step, Owner, Recorded};
 use crate::dse::Error;
 use crate::wwise::engine::{Envelope, MediaRef, Plan, Voice};
 use std::collections::HashMap;
@@ -22,6 +23,8 @@ pub struct Mixed {
     pub right: Vec<i16>,
     /// Start and end of the loop in samples.
     pub loop_points: Option<(u32, u32)>,
+    /// Taps of each voice over the whole mix, when muted flags were given.
+    pub taps: Option<Recorded>,
 }
 
 /// Output rate of the engine's voices, the rate every render is made at.
@@ -130,13 +133,23 @@ fn clamp16(value: f64) -> i64 {
 }
 
 /// Mixes the voices of a plan at the engine's output rate, asking decode for each media file once.
-pub fn mix(plan: &Plan, decode: &mut dyn FnMut(&MediaRef) -> Result<Decoded, Error>) -> Result<Mixed, Error> {
+pub fn mix(plan: &Plan, decode: &mut dyn FnMut(&MediaRef) -> Result<Decoded, Error>, muted: Option<&[bool]>) -> Result<Mixed, Error> {
     let rate_f = VOICE_RATE;
     let total = (plan.length * rate_f / 1000.0).round().max(0.0) as usize;
     let mut left = vec![0.0f64; total];
     let mut right = vec![0.0f64; total];
+    // with muted flags, each voice is mixed apart first to be tapped
+    let mut recorded = muted.map(|_| Recorded::new(recording_step(OUTPUT_RATE)));
+    let mut alone = (vec![0.0f64; if recorded.is_some() { total } else { 0 }], vec![0.0f64; if recorded.is_some() { total } else { 0 }]);
     let mut cache: HashMap<MediaRef, Decoded> = HashMap::new();
-    for voice in &plan.voices {
+    for (number, voice) in plan.voices.iter().enumerate() {
+        let (voice_left, voice_right) = if recorded.is_some() {
+            alone.0.iter_mut().for_each(|v| *v = 0.0);
+            alone.1.iter_mut().for_each(|v| *v = 0.0);
+            (&mut alone.0, &mut alone.1)
+        } else {
+            (&mut left, &mut right)
+        };
         if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(voice.media) {
             slot.insert(decode(&voice.media)?);
         }
@@ -192,15 +205,27 @@ pub fn mix(plan: &Plan, decode: &mut dyn FnMut(&MediaRef) -> Result<Decoded, Err
             }
             let time = at as f64 * 1000.0 / rate_f;
             let amp = gain * voice.envelopes.iter().map(|envelope| envelope_gain(envelope, time)).product::<f64>();
-            left[at] += out[0] as f64 * amp * pan_left;
-            right[at] += out[1] as f64 * amp * pan_right;
+            voice_left[at] += out[0] as f64 * amp * pan_left;
+            voice_right[at] += out[1] as f64 * amp * pan_right;
         }
+        if let (Some(recorded), Some(muted)) = (recorded.as_mut(), muted) {
+            recorded.add(number, Owner::default(), &alone.0, &alone.1);
+            if !is_muted(muted, number) {
+                for at in 0..total {
+                    left[at] += alone.0[at];
+                    right[at] += alone.1[at];
+                }
+            }
+        }
+    }
+    if let Some(recorded) = recorded.as_mut() {
+        recorded.even();
     }
     // the mix goes through the output stage of the voice processor, its limiter softening what passes full scale
     let clip = |values: &[f64]| -> Vec<i16> { values.iter().map(|&value| crate::lle3ds::dsp::limit(value.round() as i64) as i16).collect() };
     let loop_points =
         plan.loop_region.map(|(start, end)| ((start * rate_f / 1000.0).round() as u32, ((end * rate_f / 1000.0).round() as u32).min(total as u32)));
-    Ok(Mixed { left: clip(&left), right: clip(&right), loop_points })
+    Ok(Mixed { left: clip(&left), right: clip(&right), loop_points, taps: recorded })
 }
 
 #[cfg(test)]

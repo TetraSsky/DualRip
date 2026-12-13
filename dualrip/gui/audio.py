@@ -14,6 +14,8 @@ PAUSED = 'paused'
 
 BLOCKSIZE = 1024
 RING_SECONDS = 2.0
+# played audio the live ring keeps behind what the device plays, so the scopes can show what is heard
+HISTORY_SECONDS = 0.5
 
 class _Player:
     """Output stream and buffer state of the preview player."""
@@ -52,6 +54,11 @@ class _Player:
         self._seek_target = None # pending seek, content frame, for the producer
         self._cond = threading.Condition(self._lock) # wakes the producer on free space or seek
         self._volume = 1.0 # output gain, 0.0 to 1.0
+        self._taps = None # int16 per channel samples, shape (channels, R) in live mode, (channels, frames) for a complete buffer
+        self._owners = [] # (write index, owners) of the pushed blocks, owners a list of (track, program) per channel
+        self._taps_step = 1 # frames per kept tap sample of a complete buffer
+        self._hold = 0 # ring frames kept behind the read index
+        self._lag = BLOCKSIZE # frames between the read index and what the device plays
 
     def recheck_device(self, qt_id=None):
         """Rebind the stream when the default output device changes."""
@@ -161,14 +168,19 @@ class _Player:
             self._live = False
         if not self._ensure_stream(rate):
             return None
-        R = max(int(rate * RING_SECONDS), BLOCKSIZE * 4)
+        # the device lag is known once the stream is open
+        hold = int(rate * HISTORY_SECONDS) + self._lag
+        R = max(int(rate * RING_SECONDS), BLOCKSIZE * 4) + hold
         ring = np.zeros((R, 2), dtype=np.int16)
         cpos = np.zeros(R, dtype=np.int64)
         with self._lock:
             self._live = True
             self._ring = ring
             self._cpos = cpos
+            self._taps = None
+            self._owners = []
             self._R = R
+            self._hold = hold
             self._rate = rate
             self._w = 0
             self._rd = 0
@@ -188,8 +200,8 @@ class _Player:
             self._underruns = 0
             return self._epoch
 
-    def live_push(self, token, content_start, block):
-        """Append a block into the free ring space, return the number of frames written."""
+    def live_push(self, token, content_start, block, taps=None, owners=None):
+        """Append a block into the free ring space with the taps of its channels, return the number of frames written."""
         block = np.ascontiguousarray(block, dtype=np.int16)
         m = len(block)
         if m == 0:
@@ -197,7 +209,7 @@ class _Player:
         with self._lock:
             if token != self._epoch or not self._live:
                 return 0
-            free = self._R - (self._w - self._rd)
+            free = self._free()
             if free <= 0:
                 return 0
             take = min(m, free)
@@ -214,12 +226,73 @@ class _Player:
                 self._cpos[start:R] = crange[:first]
                 self._ring[0 : end - R] = block[first:take]
                 self._cpos[0 : end - R] = crange[first:]
+            if taps is not None and len(taps):
+                self._push_taps(taps[:, :take], start, end)
+                self._owners.append((self._w, owners or []))
+                # owners older than the playhead are no longer shown
+                while len(self._owners) > 1 and self._owners[1][0] <= self._rd:
+                    self._owners.pop(0)
             self._w += take
-            prime = min(self._R, max(BLOCKSIZE * 2, int(self._rate * 0.08)))
+            prime = min(self._R - self._hold, max(BLOCKSIZE * 2, int(self._rate * 0.08)))
             if self._armed_live and (self._w - self._rd) >= prime:
                 self._state = PLAYING
                 self._armed_live = False
             return take
+
+    # called with _lock held
+    def _free(self):
+        """Returns the ring frames the producer may write, the played history behind the read index kept."""
+        return self._R - self._hold - (self._w - self._rd)
+
+    # called with _lock held, from live_push
+    def _push_taps(self, taps, start, end):
+        """Writes the taps of a block at the ring positions of its frames, growing the channel count as needed."""
+        R = self._R
+        rows = len(taps)
+        if self._taps is None or len(self._taps) < rows:
+            grown = np.zeros((rows, R), dtype=np.int16)
+            if self._taps is not None:
+                grown[: len(self._taps)] = self._taps
+            self._taps = grown
+        held = self._taps
+        if end <= R:
+            held[:rows, start:end] = taps
+            held[rows:, start:end] = 0
+        else:
+            first = R - start
+            held[:rows, start:R] = taps[:, :first]
+            held[:rows, 0 : end - R] = taps[:, first:]
+            held[rows:, start:R] = 0
+            held[rows:, 0 : end - R] = 0
+
+    def scope(self, n):
+        """Returns the last n samples of each channel up to the playhead and what plays on each, or None without taps."""
+        with self._lock:
+            taps = self._taps
+            if taps is None:
+                return None
+            if self._live:
+                # the device plays the frames handed to it some time later
+                end = self._rd - self._lag
+                # a device opened since the ring was made may lag more than it keeps
+                n = min(n, self._hold - self._lag)
+                if end <= 0 or n <= 0:
+                    return None
+                idx = np.arange(end - n, end) % self._R
+                window = taps[:, idx]
+                owners = self._owners[0][1] if self._owners else []
+                for at, held in self._owners:
+                    if at < end:
+                        owners = held
+                return window, owners
+            # a complete buffer keeps one tap sample in every step frames
+            step = self._taps_step
+            n = max(1, n // step)
+            end = min(max(0, self._pos - self._lag) // step, taps.shape[1])
+            start = max(0, end - n)
+            window = np.zeros((len(taps), n), dtype=np.int16)
+            window[:, n - (end - start) :] = taps[:, start:end]
+            return window, self._owners[0][1] if self._owners else []
 
     def live_wait_space(self, token, timeout):
         """Wait for ring space or a seek, return False if the token is stale."""
@@ -228,7 +301,7 @@ class _Player:
                 return False
             if self._seek_target is not None:
                 return True
-            if self._R - (self._w - self._rd) > 0:
+            if self._free() > 0:
                 return True
             self._cond.wait(timeout)
             return token == self._epoch
@@ -261,6 +334,38 @@ class _Player:
         """Returns whether a seek is pending for the token."""
         with self._lock:
             return token == self._epoch and self._seek_target is not None
+
+    def live_splice_point(self, token, lead):
+        """Returns the content frame buffered lead frames past the playhead, or None when the ring holds no audio that far."""
+        with self._lock:
+            if token != self._epoch or not self._live or self._seek_target is not None:
+                return None
+            at = self._rd + lead
+            if at >= self._w:
+                return None
+            return int(self._cpos[at % self._R])
+
+    def live_splice(self, token, content, guard):
+        """Drops the buffered audio from the frame holding a content position on, so new audio follows the old without a gap.
+
+        The frame must still be at least guard frames past the playhead, returns whether the ring was cut there.
+        """
+        with self._lock:
+            if token != self._epoch or not self._live or self._seek_target is not None:
+                return False
+            start = self._rd + guard
+            if start >= self._w:
+                return False
+            idx = np.arange(start, self._w) % self._R
+            found = np.nonzero(self._cpos[idx] == content)[0]
+            if not len(found):
+                return False
+            cut = start + int(found[0])
+            self._w = cut
+            self._owners = [o for o in self._owners if o[0] < cut] or self._owners[:1]
+            self._ended = False
+            self._cond.notify()
+            return True
 
     def live_end(self, token):
         """Mark the stream as ended at its natural end."""
@@ -326,6 +431,7 @@ class _Player:
             self._stream = stream
             self._stream_rate = rate
             self._stream_device = device
+            self._lag = BLOCKSIZE + int(float(getattr(stream, 'latency', 0.0)) * rate)
             return True
 
     def warmup(self, rate):
@@ -335,8 +441,8 @@ class _Player:
             return
         self._ensure_stream(int(rate))
 
-    def load(self, audio, rate, loop_start=None, loop_end=None):
-        """Load a complete int16 stereo sound without starting playback."""
+    def load(self, audio, rate, loop_start=None, loop_end=None, taps=None, owners=None, taps_step=1):
+        """Load a complete int16 stereo sound without starting playback, with the taps of its channels when given."""
         if _sd is None:
             return False
         audio = np.ascontiguousarray(audio, dtype=np.int16)
@@ -365,7 +471,22 @@ class _Player:
             self._loop_end = le
             self._pos = 0
             self._underruns = 0
+            self._taps = None if taps is None else np.ascontiguousarray(taps, dtype=np.int16)
+            self._owners = [(0, owners or [])]
+            self._taps_step = max(1, int(taps_step))
         return True
+
+    def replace(self, audio, taps=None, owners=None, taps_step=1):
+        """Swaps the complete buffer for another mix of the same sound, keeping the playhead, the state and the loop, return whether it took."""
+        audio = np.ascontiguousarray(audio, dtype=np.int16)
+        with self._lock:
+            if self._live or self._data is None or audio.ndim != 2 or len(audio) != self._filled:
+                return False
+            self._data = audio
+            self._taps = None if taps is None else np.ascontiguousarray(taps, dtype=np.int16)
+            self._owners = [(0, owners or [])]
+            self._taps_step = max(1, int(taps_step))
+            return True
 
     def play(self):
         """Start, or resume from the current playhead."""
@@ -421,6 +542,8 @@ class _Player:
             self._live = False
             self._ring = None
             self._cpos = None
+            self._taps = None
+            self._owners = []
             self._data = None
             self._state = STOPPED
             self._armed_live = False
@@ -512,16 +635,20 @@ def warmup(rate):
     """Open the output stream ahead of the first playback."""
     _player.warmup(rate)
 
-def load(audio, rate, loop_start=None, loop_end=None):
-    """Load a complete int16 stereo array, return whether it succeeded."""
-    return _player.load(audio, rate, loop_start, loop_end)
+def load(audio, rate, loop_start=None, loop_end=None, taps=None, owners=None, taps_step=1):
+    """Load a complete int16 stereo array, with the taps of its channels kept one in every taps_step frames when given, return whether it succeeded."""
+    return _player.load(audio, rate, loop_start, loop_end, taps, owners, taps_step)
 
 def live_begin(rate, loop_marks=None):
     """Prepare live ring playback, return the epoch token or None."""
     return _player.live_begin(rate, loop_marks)
 
-def live_push(token, content_start, block):
-    return _player.live_push(token, content_start, block)
+def live_push(token, content_start, block, taps=None, owners=None):
+    return _player.live_push(token, content_start, block, taps, owners)
+
+def scope(n):
+    """Returns the last n samples of each channel up to the playhead and what plays on each, or None without taps."""
+    return _player.scope(n)
 
 def live_wait_space(token, timeout):
     return _player.live_wait_space(token, timeout)
@@ -534,6 +661,16 @@ def consume_seek(token):
 
 def live_seek_pending(token):
     return _player.live_seek_pending(token)
+
+def live_splice_point(token, lead):
+    return _player.live_splice_point(token, lead)
+
+def live_splice(token, content, guard):
+    return _player.live_splice(token, content, guard)
+
+def replace(audio, taps=None, owners=None, taps_step=1):
+    """Swaps the complete buffer for another mix of the same sound, keeping the playhead, return whether it took."""
+    return _player.replace(audio, taps, owners, taps_step)
 
 def live_end(token):
     _player.live_end(token)

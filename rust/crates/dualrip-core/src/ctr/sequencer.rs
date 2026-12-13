@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::channels::{Channels, Owner};
 use crate::choices::{forced_at, Forced};
 use crate::ctr::cbnk::Region;
 use crate::ctr::cprims::*;
@@ -453,6 +454,10 @@ pub struct Player {
     pub rng: Rng,
     /// Values the draws return instead of random ones, by drawing command.
     pub forced: Vec<Forced>,
+    /// Channel view of the mix: taps of each voice or track and the ones muted, None for the plain mix.
+    pub channels: Option<Channels>,
+    /// A muted voice sounded in the last block, so the render is not silent.
+    pub muted_sound: bool,
     pub tracks: Vec<Track>,
     pub active: Vec<usize>,
     pub voices: Vec<Voice>,
@@ -484,6 +489,8 @@ impl Player {
             variables: [-1; 32],
             rng: Rng::default(),
             forced: Vec::new(),
+            channels: None,
+            muted_sound: false,
             tracks: (0..16).map(|_| Track::default()).collect(),
             active: Vec::new(),
             voices: vec![Voice::default(); NUM_VOICES],
@@ -694,6 +701,13 @@ impl Player {
     pub fn generate(&mut self, n: usize, produce: bool) -> (Vec<f64>, Vec<f64>) {
         let mut out_l = vec![0.0; n];
         let mut out_r = vec![0.0; n];
+        // with a channel view, each voice is mixed apart first to be tapped
+        let mut voice_l = vec![0.0; if self.channels.is_some() { n } else { 0 }];
+        let mut voice_r = voice_l.clone();
+        if let Some(view) = self.channels.as_mut().filter(|_| produce) {
+            view.begin(n);
+        }
+        self.muted_sound = false;
 
         for index in 0..self.voices.len() {
             if self.voices[index].state == CS_NONE || self.voices[index].inc <= 0.0 {
@@ -746,6 +760,14 @@ impl Player {
             let vol_r = voice.vol_r;
             let samples = voice.samples.clone();
             let mut dead = false;
+            let apart = self.channels.is_some();
+            let (target_l, target_r) = if apart {
+                voice_l.iter_mut().for_each(|v| *v = 0.0);
+                voice_r.iter_mut().for_each(|v| *v = 0.0);
+                (&mut voice_l, &mut voice_r)
+            } else {
+                (&mut out_l, &mut out_r)
+            };
             for step in 0..n {
                 if pos >= ln as f64 {
                     if looping && !cut_at_wrap {
@@ -769,9 +791,24 @@ impl Player {
                     0.0
                 };
                 let value = s0 + (s1 - s0) * frac;
-                out_l[step] += value * vol_l;
-                out_r[step] += value * vol_r;
+                target_l[step] += value * vol_l;
+                target_r[step] += value * vol_r;
                 pos += inc;
+            }
+            if let Some(view) = self.channels.as_mut() {
+                let track = self.voices[index].track_id;
+                let program = usize::try_from(track).ok().and_then(|t| self.tracks.get(t)).map_or(-1, |t| t.patch as i32);
+                let left: Vec<i64> = voice_l.iter().map(|v| v.round() as i64).collect();
+                let right: Vec<i64> = voice_r.iter().map(|v| v.round() as i64).collect();
+                if view.take(index, Owner { track, program }, &left, &right) {
+                    for k in 0..n {
+                        out_l[k] += voice_l[k];
+                        out_r[k] += voice_r[k];
+                    }
+                } else if left.iter().chain(&right).any(|&v| v != 0) {
+                    // a muted voice still tells a silent render from a heard one
+                    self.muted_sound = true;
+                }
             }
             self.voices[index].pos = pos;
             if dead || self.voices[index].dead_wrap {

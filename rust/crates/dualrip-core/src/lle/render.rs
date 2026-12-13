@@ -7,6 +7,7 @@ use super::cpu::{CpuError, CpuResult};
 use super::driver::{Driver, Mem, Watch, DATA, SHARED};
 use super::locate::Entry;
 use super::mixer::{Voice, Waves};
+use crate::channels::{Channels, Owner};
 use crate::choices::Forced;
 use crate::period::{digest, loop_end, Passes, Repetition};
 use crate::sdat::cprims::SECONDS_PER_CLOCK;
@@ -325,6 +326,8 @@ fn layout_error() -> CpuError {
 /// Renders a sound by running the driver one frame at a time.
 #[derive(Clone)]
 pub struct LleRenderer {
+    /// Channel view of the mix: taps of each voice or track and the ones muted, None for the plain mix.
+    pub channels: Option<Channels>,
     d: Driver<TrackWatch>,
     voices: Vec<Voice>,
     waves: std::sync::Arc<std::sync::Mutex<Waves>>,
@@ -413,6 +416,7 @@ impl LleRenderer {
             d.hw.mem.w16(SHARED + at, value as u16 as u32)?;
         }
         let mut r = LleRenderer {
+            channels: None,
             d,
             voices: (0..16).map(Voice::new).collect(),
             waves: Default::default(),
@@ -1038,6 +1042,21 @@ impl LleRenderer {
         // mixed until a sound is heard, so the length pass knows a silent render
         let mix = self.recording && (produce || !self.audible);
         let order: Vec<usize> = (0..16).filter(|&ch| self.d.hw.active[ch]).collect();
+        // the track of each voice, numbered as the sequence opened them
+        let owners: Vec<i32> = if self.channels.is_some() && mix {
+            (0..16)
+                .map(|ch| {
+                    let slot = self.voice_state(ch).3;
+                    slot.and_then(|s| tracks.iter().position(|&t| t == s)).map_or(-1, |k| k as i32)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // only what is recorded goes to the channels, so their taps follow the output
+        if let Some(view) = self.channels.as_mut().filter(|_| mix) {
+            view.begin(n);
+        }
         for ch in order {
             let waves = self.waves.lock().unwrap_or_else(|e| e.into_inner());
             let played = self.voices[ch].block(n, mix, &waves, now);
@@ -1047,7 +1066,15 @@ impl LleRenderer {
                 self.d.hw.active[ch] = false;
                 self.d.hw.regs[ch * 0x10 + 3] &= 0x7F;
             }
-            if mix {
+            let heard = match self.channels.as_mut() {
+                Some(view) if mix => view.take(ch, Owner { track: owners[ch], program: -1 }, &p.left, &p.right),
+                _ => true,
+            };
+            if !heard {
+                // a muted voice still tells a silent render from a heard one
+                self.audible = self.audible || p.left.iter().chain(&p.right).any(|&v| v != 0);
+            }
+            if mix && heard {
                 match (&mut left, &mut right) {
                     (Some(l), Some(r)) => {
                         for k in 0..n {

@@ -5,6 +5,7 @@ use super::cprims::{CS_DECAY, CS_NONE, CS_RELEASE, CS_START, SECONDS_PER_CLOCK, 
 use super::sbnk::BankEntry;
 use super::sequencer::Player;
 use super::swar::DecodedWave;
+use crate::channels::{Channels, Owner, Recorded};
 use crate::choices::Forced;
 use crate::period::{digest, loop_end};
 
@@ -18,6 +19,8 @@ pub struct Rendered {
     pub loop_marks: Option<(i64, i64)>,
     /// Refused notes by reason and count.
     pub refusals: Vec<(&'static str, i32)>,
+    /// Taps of each channel over the render, when a recording channel view was set.
+    pub taps: Option<Recorded>,
 }
 
 /// Renderer that produces int16 stereo blocks and can be resumed.
@@ -43,6 +46,8 @@ pub struct LiveRenderer {
     pub finished: bool,
     /// Frame where the sound fell silent for good, or None while it has not.
     pub cut: Option<i64>,
+    /// Channel view of the mix: taps of each voice or track and the ones muted, None for the plain mix.
+    pub channels: Option<Channels>,
 }
 
 impl LiveRenderer {
@@ -98,6 +103,7 @@ impl LiveRenderer {
             audible: false,
             finished: false,
             cut: None,
+            channels: None,
         }
     }
 
@@ -336,6 +342,11 @@ impl LiveRenderer {
         for &index in &order {
             self.ply.channels[index].kill_after_block = false;
         }
+        // only what is recorded goes to the channels, so their taps follow the output
+        let tapping = self.recording && mix;
+        if let Some(view) = self.channels.as_mut().filter(|_| tapping) {
+            view.begin(n);
+        }
         for &index in order.iter() {
             let wave_index = self.ply.channels[index].reg.source;
             let wave = wave_index.and_then(|w| {
@@ -344,7 +355,20 @@ impl LiveRenderer {
             });
             let now_sample = self.ply.now_sample;
             let block = self.ply.channels[index].generate_block(n, mix, wave, now_sample);
-            if let Some(block) = block.filter(|_| mix) {
+            let block = block.filter(|_| mix);
+            let heard = match (self.channels.as_mut().filter(|_| tapping), &block) {
+                (Some(view), Some(block)) => {
+                    let track = self.ply.channels[index].track_id;
+                    let program = usize::try_from(track).ok().and_then(|t| self.ply.tracks.get(t)).map_or(-1, |t| t.patch);
+                    view.take(index, Owner { track, program }, &block.left, &block.right)
+                }
+                _ => true,
+            };
+            if !heard {
+                // a muted voice still tells a silent render from a heard one
+                self.audible = self.audible || block.as_ref().is_some_and(|b| b.left.iter().chain(&b.right).any(|&v| v != 0));
+            }
+            if let Some(block) = block.filter(|_| heard) {
                 match (&mut left, &mut right) {
                     (Some(l), Some(r)) => {
                         for (target, value) in l.iter_mut().zip(block.left.iter()) {
@@ -426,7 +450,8 @@ impl LiveRenderer {
         let looped = self.ply.loop_detected;
         let marks = self.loop_marks();
         let refusals = self.ply.refusals.clone();
-        Rendered { audio, looped, loop_marks: marks, refusals }
+        let taps = self.channels.as_mut().and_then(Channels::recorded);
+        Rendered { audio, looped, loop_marks: marks, refusals, taps }
     }
 }
 

@@ -5,6 +5,7 @@ use super::decode::{decode_table, Insn, Kind, Mode};
 use super::driver::{arm7_memory, Hw, Mem, Watch, BUDGET, RET, STACK_TOP};
 use super::locate::Code;
 use super::mixer::{Voice, Waves};
+use crate::channels::{Channels, Owner, Recorded};
 use crate::period::{digest, loop_end};
 use crate::sdat::cprims::ARM7_CLOCK;
 use std::collections::HashMap;
@@ -399,9 +400,10 @@ impl SdfdDriver {
         Ok(false)
     }
 
-    /// Plays the sound to its end, or through its longest loop, and mixes the hardware channels at rate.
-    pub fn render(self, rate: f64) -> CpuResult<Rendered> {
+    /// Plays the sound to its end, or through its longest loop, and mixes the hardware channels at rate, tapped and muted by the view when given.
+    pub fn render(self, rate: f64, view: Option<Channels>) -> CpuResult<Rendered> {
         let mut render = SdfdRender::new(self, rate);
+        render.channels = view;
         while !render.step()? {}
         Ok(render.finish())
     }
@@ -425,10 +427,14 @@ pub struct Rendered {
     pub right: Vec<i16>,
     /// Start and end of the loop in samples.
     pub loop_points: Option<(u32, u32)>,
+    /// Taps of each hardware channel over the render, when a recording channel view was given.
+    pub taps: Option<Recorded>,
 }
 
 /// A sound being rendered tick by tick, ended only by the driver: its player at rest and its channels silent, its longest loop closed, or its state repeating.
 pub struct SdfdRender {
+    /// Channel view of the mix by hardware channel: taps and the channels muted, None for the plain mix.
+    pub channels: Option<Channels>,
     /// The driver playing the sound.
     driver: SdfdDriver,
     /// Output rate.
@@ -469,6 +475,7 @@ impl SdfdRender {
     /// Returns a render of what a driver was asked to play.
     pub fn new(driver: SdfdDriver, rate: f64) -> SdfdRender {
         SdfdRender {
+            channels: None,
             driver,
             rate,
             tick_samples: SECONDS_PER_TICK * rate,
@@ -604,6 +611,9 @@ impl SdfdRender {
         let mut block_left = vec![0i64; n];
         let mut block_right = vec![0i64; n];
         let driver = &mut self.driver;
+        if let Some(view) = self.channels.as_mut() {
+            view.begin(n);
+        }
         for ch in 0..CHANNELS {
             if !driver.bus.hw.active[ch] {
                 continue;
@@ -612,6 +622,10 @@ impl SdfdRender {
             if played.stopped {
                 driver.bus.hw.active[ch] = false;
                 driver.bus.hw.regs[ch * 0x10 + 3] &= 0x7F;
+            }
+            // the driver's channels take no known track, so its view is by channel
+            if self.channels.as_mut().is_some_and(|view| !view.take(ch, Owner::default(), &played.left, &played.right)) {
+                continue;
             }
             for k in 0..n {
                 block_left[k] += played.left[k];
@@ -633,7 +647,15 @@ impl SdfdRender {
             self.right.truncate(end.max(0) as usize);
         }
         let loop_points = self.loop_samples.map(|(start, end)| (start.max(0) as u32, end.max(0) as u32));
-        Rendered { left: clip(&self.left), right: clip(&self.right), loop_points }
+        let length = self.left.len();
+        let taps = self.channels.as_mut().and_then(Channels::recorded).map(|mut found| {
+            let kept = length.div_ceil(found.step);
+            for tap in found.taps.iter_mut() {
+                tap.resize(kept, 0);
+            }
+            found
+        });
+        Rendered { left: clip(&self.left), right: clip(&self.right), loop_points, taps }
     }
 }
 

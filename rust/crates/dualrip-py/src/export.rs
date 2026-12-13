@@ -8,12 +8,14 @@ use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use dualrip_core::channels::{Channels, Unit};
 use dualrip_core::convert::AudioFormat;
 use dualrip_core::ctr::archive::StreamMode;
 use dualrip_core::export::{self, RenderResult as CoreResult, Summary};
 
 use crate::ctr::{CtrArchive, CtrSound};
 use crate::dse::{DseArchive, DseEntry};
+use crate::live::channels_array;
 use crate::sbin::SbinArchive;
 use crate::sdat::{BankResolver, SdatFile, SeqArc, SeqEntry};
 use crate::sdfd::{SdfdArchive, SdfdSound};
@@ -37,6 +39,11 @@ pub struct RenderResult {
     pub rate: Option<u32>,
     pub reason: String,
     pub variant: String,
+    /// Kept samples of each channel as an int16 (channels, kept) array, one in every taps_step frames, None without a channel view.
+    pub taps: Option<Py<PyAny>>,
+    pub taps_step: usize,
+    /// Track and program of each channel, -1 when unknown.
+    pub owners: Vec<(i32, i32)>,
 }
 
 #[pymethods]
@@ -60,13 +67,31 @@ impl RenderResult {
         rate: Option<u32>,
         reason: String,
     ) -> RenderResult {
-        RenderResult { index, name, status, bank_label, duration, loop_start, loop_end, audio, error, rate, reason, variant: String::new() }
+        RenderResult {
+            index,
+            name,
+            status,
+            bank_label,
+            duration,
+            loop_start,
+            loop_end,
+            audio,
+            error,
+            rate,
+            reason,
+            variant: String::new(),
+            taps: None,
+            taps_step: 1,
+            owners: Vec::new(),
+        }
     }
 }
 
 /// Returns the Python result of a core render, its audio as an array when kept.
 fn result(py: Python<'_>, res: CoreResult) -> PyResult<RenderResult> {
     let audio = res.audio.as_deref().map(|samples| stereo_array(py, samples)).transpose()?;
+    let taps = res.taps.as_ref().map(|recorded| channels_array(py, &recorded.taps)).transpose()?;
+    let (taps_step, owners) = res.taps.as_ref().map_or((1, Vec::new()), |r| (r.step, r.owners.iter().map(|o| (o.track, o.program)).collect()));
     Ok(RenderResult {
         index: res.index,
         name: res.name,
@@ -80,7 +105,15 @@ fn result(py: Python<'_>, res: CoreResult) -> PyResult<RenderResult> {
         rate: res.rate,
         reason: res.reason,
         variant: res.variant,
+        taps,
+        taps_step,
+        owners,
     })
+}
+
+/// Returns the muted flags of a channel view given as (unit, muted), None without one.
+fn muted_of(channels: &Option<(String, Vec<bool>)>) -> Option<Vec<bool>> {
+    channels.as_ref().map(|(_, muted)| muted.clone())
 }
 
 /// Python callbacks of one batch, the first error they raise kept for the caller.
@@ -176,7 +209,7 @@ fn overrides(map: Option<Vec<(usize, Vec<usize>)>>) -> Vec<(usize, Vec<usize>)> 
 
 /// Renders one SDAT entry with its audio.
 #[pyfunction]
-#[pyo3(signature = (sdat, seqarc, entry, rate=44100.0, resolver=None, variables=None, variant=None))]
+#[pyo3(signature = (sdat, seqarc, entry, rate=44100.0, resolver=None, variables=None, variant=None, channels=None))]
 #[allow(clippy::too_many_arguments)]
 fn render_one(
     py: Python<'_>,
@@ -187,15 +220,18 @@ fn render_one(
     resolver: Option<&BankResolver>,
     variables: Option<(u8, i16)>,
     variant: Option<usize>,
+    channels: Option<(String, Vec<bool>)>,
 ) -> PyResult<RenderResult> {
     let core_entry = entry.core();
     let vars: Vec<(u8, i16)> = variables.into_iter().collect();
     let forced = crate::sdat::forced_draws(seqarc.blob_bytes(), &core_entry, variant);
+    let view = channels.map(|(unit, muted)| Channels::new(Unit::parse(&unit), muted));
+    let blob = seqarc.blob_bytes();
     let res = match resolver {
-        Some(resolver) => py.detach(|| export::render_one(&sdat.inner, seqarc.blob_bytes(), &core_entry, rate, &resolver.inner, &vars, &forced)),
+        Some(resolver) => py.detach(|| export::render_one(&sdat.inner, blob, &core_entry, rate, &resolver.inner, &vars, &forced, view.as_ref())),
         None => {
             let own = BankResolver::new_for(sdat, seqarc);
-            py.detach(|| export::render_one(&sdat.inner, seqarc.blob_bytes(), &core_entry, rate, &own.inner, &vars, &forced))
+            py.detach(|| export::render_one(&sdat.inner, blob, &core_entry, rate, &own.inner, &vars, &forced, view.as_ref()))
         }
     };
     result(py, res)
@@ -203,15 +239,23 @@ fn render_one(
 
 /// Decodes one SDAT stream at its native rate.
 #[pyfunction]
-#[pyo3(signature = (sdat, stream_id, name, keep_audio=true))]
-fn render_strm_one(py: Python<'_>, sdat: &SdatFile, stream_id: usize, name: &str, keep_audio: bool) -> PyResult<RenderResult> {
-    let (res, _pcm) = py.detach(|| export::render_strm_one(&sdat.inner, stream_id, name, keep_audio));
+#[pyo3(signature = (sdat, stream_id, name, keep_audio=true, channels=None))]
+fn render_strm_one(
+    py: Python<'_>,
+    sdat: &SdatFile,
+    stream_id: usize,
+    name: &str,
+    keep_audio: bool,
+    channels: Option<(String, Vec<bool>)>,
+) -> PyResult<RenderResult> {
+    let muted = muted_of(&channels);
+    let (res, _pcm) = py.detach(|| export::render_strm_one(&sdat.inner, stream_id, name, keep_audio, muted.as_deref()));
     result(py, res)
 }
 
 /// Renders one 3DS sound, or one stereo layer of a multi-channel stream.
 #[pyfunction]
-#[pyo3(signature = (archive, sound, rate, keep_audio=true, layer=None))]
+#[pyo3(signature = (archive, sound, rate, keep_audio=true, layer=None, channels=None))]
 fn render_ctr_one(
     py: Python<'_>,
     archive: &CtrArchive,
@@ -219,32 +263,64 @@ fn render_ctr_one(
     rate: f64,
     keep_audio: bool,
     layer: Option<usize>,
+    channels: Option<(String, Vec<bool>)>,
 ) -> PyResult<RenderResult> {
-    let (res, _pcm) = archive.with_render(py, |inner| export::render_ctr_one(inner, &sound.inner, rate, keep_audio, layer));
+    let (res, _pcm) = archive.with_render(py, |inner| {
+        inner.view = channels.map(|(unit, muted)| Channels::new(Unit::parse(&unit), muted));
+        let found = export::render_ctr_one(inner, &sound.inner, rate, keep_audio, layer);
+        inner.view = None;
+        found
+    });
     result(py, res)
 }
 
 /// Renders one DSE sound at its own rate.
 #[pyfunction]
-#[pyo3(signature = (archive, entry, rate, keep_audio=true))]
-fn render_dse_one(py: Python<'_>, archive: &DseArchive, entry: &DseEntry, rate: f64, keep_audio: bool) -> PyResult<RenderResult> {
-    let (res, _pcm) = py.detach(|| export::render_dse_one(&archive.inner, entry.entry(), rate, keep_audio));
+#[pyo3(signature = (archive, entry, rate, keep_audio=true, channels=None))]
+fn render_dse_one(
+    py: Python<'_>,
+    archive: &DseArchive,
+    entry: &DseEntry,
+    rate: f64,
+    keep_audio: bool,
+    channels: Option<(String, Vec<bool>)>,
+) -> PyResult<RenderResult> {
+    let muted = muted_of(&channels);
+    let (res, _pcm) = py.detach(|| export::render_dse_one(&archive.inner, entry.entry(), rate, keep_audio, muted.as_deref()));
     result(py, res)
 }
 
 /// Renders one variant of an SDFD sound with the ROM's own driver.
 #[pyfunction]
-#[pyo3(signature = (archive, sound, rate, variant=0, keep_audio=true))]
-fn render_sdfd_one(py: Python<'_>, archive: &SdfdArchive, sound: &SdfdSound, rate: f64, variant: usize, keep_audio: bool) -> PyResult<RenderResult> {
-    let (res, _pcm) = py.detach(|| export::render_sdfd_one(&archive.inner, sound.sound(), variant, rate, keep_audio));
+#[pyo3(signature = (archive, sound, rate, variant=0, keep_audio=true, channels=None))]
+#[allow(clippy::too_many_arguments)]
+fn render_sdfd_one(
+    py: Python<'_>,
+    archive: &SdfdArchive,
+    sound: &SdfdSound,
+    rate: f64,
+    variant: usize,
+    keep_audio: bool,
+    channels: Option<(String, Vec<bool>)>,
+) -> PyResult<RenderResult> {
+    let view = channels.map(|(unit, muted)| Channels::new(Unit::parse(&unit), muted));
+    let (res, _pcm) = py.detach(|| export::render_sdfd_one(&archive.inner, sound.sound(), variant, rate, keep_audio, view));
     result(py, res)
 }
 
 /// Decodes one sample of an SDFD block at its own rate.
 #[pyfunction]
-#[pyo3(signature = (archive, block, offset, keep_audio=true))]
-fn render_sdfd_sample(py: Python<'_>, archive: &SdfdArchive, block: usize, offset: usize, keep_audio: bool) -> PyResult<RenderResult> {
-    let res = py.detach(|| export::render_sdfd_sample(&archive.inner, block, offset, keep_audio));
+#[pyo3(signature = (archive, block, offset, keep_audio=true, channels=None))]
+fn render_sdfd_sample(
+    py: Python<'_>,
+    archive: &SdfdArchive,
+    block: usize,
+    offset: usize,
+    keep_audio: bool,
+    channels: Option<(String, Vec<bool>)>,
+) -> PyResult<RenderResult> {
+    let muted = muted_of(&channels);
+    let res = py.detach(|| export::render_sdfd_sample(&archive.inner, block, offset, keep_audio, muted.as_deref()));
     result(py, res)
 }
 
@@ -395,9 +471,17 @@ fn rip_sdfd_folder(
 
 /// Decodes one entry of a bank file at its own rate, looping where the game's engine loops it.
 #[pyfunction]
-#[pyo3(signature = (archive, file, entry, keep_audio=true))]
-fn render_sbin_one(py: Python<'_>, archive: &SbinArchive, file: usize, entry: usize, keep_audio: bool) -> PyResult<RenderResult> {
-    let (res, _pcm) = py.detach(|| export::render_sbin_one(&archive.inner, file, entry, keep_audio));
+#[pyo3(signature = (archive, file, entry, keep_audio=true, channels=None))]
+fn render_sbin_one(
+    py: Python<'_>,
+    archive: &SbinArchive,
+    file: usize,
+    entry: usize,
+    keep_audio: bool,
+    channels: Option<(String, Vec<bool>)>,
+) -> PyResult<RenderResult> {
+    let muted = muted_of(&channels);
+    let (res, _pcm) = py.detach(|| export::render_sbin_one(&archive.inner, file, entry, keep_audio, muted.as_deref()));
     result(py, res)
 }
 
@@ -427,6 +511,20 @@ fn audio_format(name: &str) -> PyResult<AudioFormat> {
     AudioFormat::parse(name).ok_or_else(|| PyValueError::new_err(format!("unknown export format {name:?} (wav, lwav, bcwav, strm)")))
 }
 
+/// Writes a stereo int16 render to path in an export format, with its loop when given, and returns the path written.
+#[pyfunction]
+#[pyo3(signature = (path, audio, rate, loop_start=None, loop_end=None, format="wav"))]
+fn write_sound(path: PathBuf, audio: Vec<[i16; 2]>, rate: u32, loop_start: Option<u32>, loop_end: Option<u32>, format: &str) -> PyResult<PathBuf> {
+    let format = audio_format(format)?;
+    let samples: Vec<i16> = audio.iter().flatten().copied().collect();
+    let loops = loop_start.zip(loop_end);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (name, bytes) = dualrip_core::convert::convert(&name, dualrip_core::wav::encode(&samples, 2, rate, loops), format);
+    let target = path.with_file_name(name);
+    std::fs::write(&target, bytes).map_err(|e| PyOSError::new_err(e.to_string()))?;
+    Ok(target)
+}
+
 /// Registers the export classes and functions on the module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RenderResult>()?;
@@ -438,6 +536,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(render_sdfd_sample, m)?)?;
     m.add_function(wrap_pyfunction!(rip_sdfd_folder, m)?)?;
     m.add_function(wrap_pyfunction!(render_sbin_one, m)?)?;
+    m.add_function(wrap_pyfunction!(write_sound, m)?)?;
     m.add_function(wrap_pyfunction!(rip_sbin_file, m)?)?;
     m.add_function(wrap_pyfunction!(rip_sequences, m)?)?;
     m.add_function(wrap_pyfunction!(rip_archive, m)?)?;

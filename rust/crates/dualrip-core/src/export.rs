@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::bankmap::{empty_reason, game_program_variable, BankResolver, Target};
+use crate::channels::{file_channels, recording_step, Channels, Recorded, Unit};
 use crate::choices::{choices, Forced, Format};
 use crate::convert::{convert, AudioFormat};
 use crate::ctr::archive::{self as ctr_archive, CtrArchive, RenderStats, Rendered, Sound as CtrSound, StreamMode};
@@ -175,6 +176,8 @@ pub struct RenderResult {
     pub reason: String,
     /// Suffix of the file name when several renders exist for one entry.
     pub variant: String,
+    /// Taps of each channel over the render, kept for the preview's scopes when a channel view was given.
+    pub taps: Option<Recorded>,
 }
 
 impl RenderResult {
@@ -460,6 +463,8 @@ struct Job<'a> {
     variables: &'a [(u8, i16)],
     /// Values the draws return instead of random ones.
     forced: &'a [Forced],
+    /// Unit and muted channels the render taps and leaves out, None for the plain mix.
+    view: Option<&'a Channels>,
 }
 
 /// Rendering of one sequence entry and what the engine recorded about it.
@@ -469,6 +474,7 @@ struct Rendering {
     marks: Option<(i64, i64)>,
     refusals: Vec<(&'static str, i32)>,
     from_driver: bool,
+    taps: Option<Recorded>,
 }
 
 /// Returns the bank view the engine renders a bank with.
@@ -563,6 +569,22 @@ impl SequenceRenderer {
     pub fn uses_driver(&self) -> bool {
         matches!(self, SequenceRenderer::Driver(_))
     }
+
+    /// Sets the channel view of the mix, None for the plain mix.
+    pub fn set_channels(&mut self, view: Option<Channels>) {
+        match self {
+            SequenceRenderer::Engine(r) => r.channels = view,
+            SequenceRenderer::Driver(r) => r.channels = view,
+        }
+    }
+
+    /// Returns the channel view of the mix, with the taps of the last block.
+    pub fn channels(&self) -> Option<&Channels> {
+        match self {
+            SequenceRenderer::Engine(r) => r.channels.as_ref(),
+            SequenceRenderer::Driver(r) => r.channels.as_ref(),
+        }
+    }
 }
 
 /// Returns the renderer of one entry, from the ROM's own sound driver when found, else from the engine.
@@ -619,15 +641,20 @@ pub fn sequence_renderer(
     forced: &[Forced],
 ) -> Result<SequenceRenderer, String> {
     let start_offset = entry.offset.ok_or_else(|| format!("entry {} is null", entry.index))?;
-    let job = Job { blob, start_offset, volume: entry.volume, priority: entry.priority, rate, variables, forced };
+    let job = Job { blob, start_offset, volume: entry.volume, priority: entry.priority, rate, variables, forced, view: None };
     renderer_for(sdat, bank_id, &job)
 }
 
 /// Returns the rendering of one entry, from the ROM's own sound driver when found, else from the engine.
 fn render_entry(sdat: &Sdat, bank_id: usize, job: &Job<'_>) -> Result<Rendering, String> {
-    match renderer_for(sdat, bank_id, job)? {
+    let mut renderer = renderer_for(sdat, bank_id, job)?;
+    renderer.set_channels(job.view.map(|v| Channels::recording(v.unit, v.muted.clone(), recording_step(job.rate as u32))));
+    match renderer {
         SequenceRenderer::Driver(mut r) => match r.render(u64::MAX) {
-            Ok(audio) => Ok(Rendering { audio, looped: r.loop_detected(), marks: r.loop_marks(), refusals: Vec::new(), from_driver: true }),
+            Ok(audio) => {
+                let taps = r.channels.as_mut().and_then(Channels::recorded);
+                Ok(Rendering { audio, looped: r.loop_detected(), marks: r.loop_marks(), refusals: Vec::new(), from_driver: true, taps })
+            }
             Err(e) => Err(e.to_string()),
         },
         SequenceRenderer::Engine(r) => {
@@ -638,9 +665,19 @@ fn render_entry(sdat: &Sdat, bank_id: usize, job: &Job<'_>) -> Result<Rendering,
                 marks: rendering.loop_marks,
                 refusals: rendering.refusals,
                 from_driver: false,
+                taps: rendering.taps,
             })
         }
     }
+}
+
+/// Returns taps cut or padded to the frames of the output they follow.
+fn fit(mut taps: Recorded, frames: usize) -> Recorded {
+    let kept = frames.div_ceil(taps.step);
+    for tap in taps.taps.iter_mut() {
+        tap.resize(kept, 0);
+    }
+    taps
 }
 
 /// Returns the refusals the engine records for an entry that the driver rendered silent.
@@ -664,6 +701,7 @@ fn engine_refusals(sdat: &Sdat, bank_id: usize, job: &Job<'_>) -> Result<Vec<(&'
 }
 
 /// Returns the stereo render of one sequence entry, with its empty reason when silent.
+#[allow(clippy::too_many_arguments)]
 pub fn render_one(
     sdat: &Sdat,
     blob: &[u8],
@@ -672,19 +710,21 @@ pub fn render_one(
     resolver: &BankResolver,
     variables: &[(u8, i16)],
     forced: &[Forced],
+    view: Option<&Channels>,
 ) -> RenderResult {
     let Some(offset) = entry.offset else { return RenderResult::null(entry.index, &entry.name) };
     let resolved = resolver.resolve(sdat, entry.index, entry.bank_id, offset);
     let label = bank_label(entry.bank_id, resolved);
-    let job = Job { blob, start_offset: offset, volume: entry.volume, priority: entry.priority, rate, variables, forced };
+    let job = Job { blob, start_offset: offset, volume: entry.volume, priority: entry.priority, rate, variables, forced, view };
     let rendering = match render_entry(sdat, resolved, &job) {
         Ok(rendering) => rendering,
         Err(message) => return RenderResult::error(entry.index, &entry.name, entry.bank_id.to_string(), message),
     };
     let peak = peak_of(&rendering.audio);
     let frames = rendering.audio.len() / 2;
+    let taps = rendering.taps.map(|taps| fit(taps, frames));
     let mut res =
-        RenderResult { index: entry.index, name: entry.name.clone(), bank_label: label, sample_rate: rate as u32, ..RenderResult::default() };
+        RenderResult { index: entry.index, name: entry.name.clone(), bank_label: label, sample_rate: rate as u32, taps, ..RenderResult::default() };
     if frames == 0 || peak == 0 {
         let refusals = if rendering.from_driver {
             match engine_refusals(sdat, resolved, &job) {
@@ -710,7 +750,7 @@ pub fn render_one(
 
 /// Returns the renders of one entry: one per distinct sound when the game sets its program, times one per way its random choices play.
 pub fn render_variants(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, resolver: &BankResolver) -> Vec<RenderResult> {
-    let Some(offset) = entry.offset else { return vec![render_one(sdat, blob, entry, rate, resolver, &[], &[])] };
+    let Some(offset) = entry.offset else { return vec![render_one(sdat, blob, entry, rate, resolver, &[], &[], None)] };
     let resolved = resolver.resolve(sdat, entry.index, entry.bank_id, offset);
     let picked = choices(Format::Sseq, blob, offset);
     // each way the random choices play, with what it picks
@@ -722,12 +762,12 @@ pub fn render_variants(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, re
     let joined = |parts: [&str; 2], sep: &str| parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(sep);
     let Some((var, groups)) = program_choices(sdat, blob, offset, resolved) else {
         if ways.len() == 1 {
-            return vec![render_one(sdat, blob, entry, rate, resolver, &[], &[])];
+            return vec![render_one(sdat, blob, entry, rate, resolver, &[], &[], None)];
         }
         // ways that sound the same make one file, numbered by its first way like the variant it is listed as
         let mut found: Vec<(Vec<usize>, RenderResult)> = Vec::new();
         for (k, (_, forced)) in ways.into_iter().enumerate() {
-            let mut res = render_one(sdat, blob, entry, rate, resolver, &[], &forced);
+            let mut res = render_one(sdat, blob, entry, rate, resolver, &[], &forced, None);
             match found.iter_mut().find(|(_, first)| first.audio.is_some() && first.audio == res.audio) {
                 Some((same, _)) => same.push(k),
                 None => {
@@ -748,7 +788,7 @@ pub fn render_variants(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, re
     for (label, forced) in ways {
         let mut found: Vec<(Vec<usize>, RenderResult)> = Vec::new();
         for values in &groups {
-            let res = render_one(sdat, blob, entry, rate, resolver, &[(var, values[0] as i16)], &forced);
+            let res = render_one(sdat, blob, entry, rate, resolver, &[(var, values[0] as i16)], &forced, None);
             if res.status != "ok" && res.status != "loop" {
                 continue;
             }
@@ -758,7 +798,7 @@ pub fn render_variants(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, re
             }
         }
         if found.is_empty() {
-            let mut res = render_one(sdat, blob, entry, rate, resolver, &[], &forced);
+            let mut res = render_one(sdat, blob, entry, rate, resolver, &[], &forced, None);
             if !label.is_empty() {
                 res.name = format!("{} ({label})", entry.name);
             }
@@ -794,7 +834,7 @@ fn parse_stream(sdat: &Sdat, index: usize) -> Result<Strm, String> {
 }
 
 /// Returns the render of one SDAT stream at its own rate, with its channels for the WAV file.
-pub fn render_strm_one(sdat: &Sdat, stream_id: usize, name: &str, keep_audio: bool) -> (RenderResult, Option<Pcm>) {
+pub fn render_strm_one(sdat: &Sdat, stream_id: usize, name: &str, keep_audio: bool, muted: Option<&[bool]>) -> (RenderResult, Option<Pcm>) {
     let strm = match parse_stream(sdat, stream_id) {
         Ok(strm) => strm,
         Err(message) => return (RenderResult::error(stream_id, name, String::new(), message), None),
@@ -804,9 +844,10 @@ pub fn render_strm_one(sdat: &Sdat, stream_id: usize, name: &str, keep_audio: bo
     let frames = if count == 0 { 0 } else { interleaved.len() / count };
     let rate = u32::from(strm.sample_rate);
     let loop_marks = strm.loop_points().map(|(start, end)| (i64::from(start), i64::from(end)));
-    let pcm = Pcm { rate, channels: deinterleave(&interleaved, count), loop_marks };
+    let mut pcm = Pcm { rate, channels: deinterleave(&interleaved, count), loop_marks };
+    let taps = file_view(&mut pcm, muted);
     let stereo = pcm.stereo();
-    let mut res = RenderResult { index: stream_id, name: name.to_string(), rate: Some(rate), sample_rate: rate, ..RenderResult::default() };
+    let mut res = RenderResult { index: stream_id, name: name.to_string(), rate: Some(rate), sample_rate: rate, taps, ..RenderResult::default() };
     res.status = status_of(frames, pcm.peak(), loop_marks.is_some());
     res.duration = if frames == 0 { 0.0 } else { frames as f64 / f64::from(rate) };
     res.loop_start = loop_marks.map(|(start, _)| start as f64 / f64::from(rate));
@@ -816,6 +857,11 @@ pub fn render_strm_one(sdat: &Sdat, stream_id: usize, name: &str, keep_audio: bo
         res.audio = Some(stereo);
     }
     (res, Some(pcm))
+}
+
+/// Taps the channels of a sound played from its file and silences the muted ones, None without muted flags.
+fn file_view(pcm: &mut Pcm, muted: Option<&[bool]>) -> Option<Recorded> {
+    muted.map(|muted| file_channels(&mut pcm.channels, muted, recording_step(pcm.rate)))
 }
 
 /// Returns the planar channels of interleaved samples with the given channel count.
@@ -839,10 +885,11 @@ fn ctr_empty_reason(sound: &CtrSound, stats: &RenderStats) -> &'static str {
 /// Returns the render of one CSAR sound, or of one stereo layer of a multi-channel stream.
 pub fn render_ctr_one(archive: &mut CtrArchive, sound: &CtrSound, rate: f64, keep_audio: bool, layer: Option<usize>) -> (RenderResult, Option<Pcm>) {
     let mut stats = RenderStats::default();
-    let rendered = match archive.render(sound, rate, layer, &mut stats) {
+    let mut rendered = match archive.render(sound, rate, layer, &mut stats) {
         Ok(rendered) => rendered,
         Err(error) => return (RenderResult::error(sound.index, &sound.name, String::new(), error.to_string()), None),
     };
+    let taps = rendered.taps.take();
     let pcm = Pcm::from(rendered);
     let frames = pcm.frames();
     let peak = pcm.peak();
@@ -855,6 +902,7 @@ pub fn render_ctr_one(archive: &mut CtrArchive, sound: &CtrSound, rate: f64, kee
         bank_label: sound.kind_label().to_string(),
         rate: Some(pcm.rate),
         sample_rate: pcm.rate,
+        taps,
         ..RenderResult::default()
     };
     res.duration = if frames == 0 || rate_native == 0.0 { 0.0 } else { frames as f64 / rate_native };
@@ -908,14 +956,16 @@ fn dse_kind_label(kind: &str) -> &'static str {
 }
 
 /// Returns the render of one DSE sound at its own rate and loop points.
-pub fn render_dse_one(archive: &DseArchive, entry: &DseEntry, rate: f64, keep_audio: bool) -> (RenderResult, Option<Pcm>) {
-    let (samples, out_rate, loop_marks, stats) = match entry.stream {
+pub fn render_dse_one(archive: &DseArchive, entry: &DseEntry, rate: f64, keep_audio: bool, muted: Option<&[bool]>) -> (RenderResult, Option<Pcm>) {
+    let (samples, out_rate, loop_marks, stats, tracks) = match entry.stream {
         Some(index) => match crate::dse::sadl::decode(&archive.streams[index]) {
-            Ok((out_rate, samples, points)) => (samples, out_rate, points.map(|(a, b)| (i64::from(a), i64::from(b))), Vec::new()),
+            Ok((out_rate, samples, points)) => (samples, out_rate, points.map(|(a, b)| (i64::from(a), i64::from(b))), Vec::new(), None),
             Err(error) => return (RenderResult::error(entry.index, &entry.name, String::new(), sadl_error(&archive.streams[index], &error)), None),
         },
         None => {
-            let (samples, stats) = crate::dse::synth::render_counted(
+            // the sequencer's voices take no hardware channel, so its view is by track
+            let view = muted.map(|m| Channels::recording(Unit::Tracks, m.to_vec(), recording_step(rate as u32)));
+            let (samples, stats, tracks) = crate::dse::synth::render_counted(
                 Arc::clone(&entry.events),
                 entry.tpqn,
                 entry.ntrk,
@@ -923,11 +973,15 @@ pub fn render_dse_one(archive: &DseArchive, entry: &DseEntry, rate: f64, keep_au
                 Arc::clone(&archive.banks[entry.bank]),
                 rate as u32,
                 0.7,
+                view,
             );
-            (samples, rate as u32, None, stats)
+            (samples, rate as u32, None, stats, tracks)
         }
     };
-    let pcm = Pcm { rate: out_rate, channels: deinterleave(&samples, 2), loop_marks };
+    let mut pcm = Pcm { rate: out_rate, channels: deinterleave(&samples, 2), loop_marks };
+    // a stream's channels are those of its file
+    let taps = if entry.stream.is_some() { file_view(&mut pcm, muted) } else { tracks };
+    let samples = pcm.interleaved();
     let frames = samples.len() / 2;
     let peak = peak_of(&samples);
     let status = status_of(frames, peak, loop_marks.is_some());
@@ -937,6 +991,7 @@ pub fn render_dse_one(archive: &DseArchive, entry: &DseEntry, rate: f64, keep_au
         name: entry.name.clone(),
         status,
         bank_label: dse_kind_label(entry.kind).to_string(),
+        taps,
         rate: Some(out_rate),
         sample_rate: out_rate,
         ..RenderResult::default()
@@ -1066,7 +1121,7 @@ pub fn rip_streams(
             _ => format!("STRM_{sid}"),
         };
         let volume = sdat.streams.get(sid).filter(|slot| slot.file_id.is_some()).map(|slot| i32::from(slot.volume));
-        let (res, pcm) = render_strm_one(sdat, sid, &name, false);
+        let (res, pcm) = render_strm_one(sdat, sid, &name, false, None);
         if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
             let file = format!("{sid:03}_{}.wav", sanitize(&name));
             batch.write(&file, &wav::encode(&pcm.interleaved(), pcm.channels.len() as u16, pcm.rate, wav_loops(pcm.loop_marks)))?;
@@ -1289,7 +1344,7 @@ pub fn rip_dse_folder(
     let mut batch = Batch::open(out_root.join(sanitize(folder)), format, progress, should_cancel)?;
     let mut seen: HashSet<String> = HashSet::new();
     run_entries(&mut batch, todo, |batch, entry| {
-        let (res, pcm) = render_dse_one(archive, entry, rate, false);
+        let (res, pcm) = render_dse_one(archive, entry, rate, false, None);
         if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
             let mut name = sanitize(&entry.name);
             if seen.contains(&name) {
@@ -1305,9 +1360,17 @@ pub fn rip_dse_folder(
 }
 
 /// Renders one variant of an SDFD sound with the game's driver.
-pub fn render_sdfd_one(archive: &SdfdArchive, sound: &SdfdSound, variant: usize, rate: f64, keep_audio: bool) -> (RenderResult, Option<Pcm>) {
+pub fn render_sdfd_one(
+    archive: &SdfdArchive,
+    sound: &SdfdSound,
+    variant: usize,
+    rate: f64,
+    keep_audio: bool,
+    view: Option<Channels>,
+) -> (RenderResult, Option<Pcm>) {
     let name = sound.name();
-    let rendered = match archive.render(sound.index, variant, rate) {
+    let view = view.map(|v| Channels::recording(Unit::Voices, v.muted, recording_step(rate as u32)));
+    let rendered = match archive.render(sound.index, variant, rate, view) {
         Ok(rendered) => rendered,
         Err(error) => return (RenderResult::error(sound.index, &name, sound.kind.to_string(), error.to_string()), None),
     };
@@ -1322,6 +1385,7 @@ pub fn render_sdfd_one(archive: &SdfdArchive, sound: &SdfdSound, variant: usize,
         name,
         status,
         bank_label: sound.kind.to_string(),
+        taps: rendered.taps,
         rate: Some(rate as u32),
         sample_rate: rate as u32,
         ..RenderResult::default()
@@ -1337,17 +1401,21 @@ pub fn render_sdfd_one(archive: &SdfdArchive, sound: &SdfdSound, variant: usize,
 }
 
 /// Decodes one sample of an SDFD block at its own rate, as its raw data plays.
-pub fn render_sdfd_sample(archive: &SdfdArchive, block: usize, offset: usize, keep_audio: bool) -> RenderResult {
+pub fn render_sdfd_sample(archive: &SdfdArchive, block: usize, offset: usize, keep_audio: bool, muted: Option<&[bool]>) -> RenderResult {
     let name = format!("sample {offset:#x}");
     let Some((samples, rate, loop_start)) = archive.sample_pcm(block, offset) else {
         return RenderResult::error(offset, &name, String::new(), "unreadable sample".to_string());
     };
     let frames = samples.len();
     let loop_marks = loop_start.map(|start| (start as i64, frames as i64));
-    let pcm = Pcm { rate, channels: vec![samples.clone(), samples], loop_marks };
+    // the sample is its only channel, heard on both sides
+    let mut alone = Pcm { rate, channels: vec![samples], loop_marks };
+    let taps = file_view(&mut alone, muted);
+    let pcm = Pcm { rate, channels: vec![alone.channels[0].clone(), alone.channels[0].clone()], loop_marks };
     let interleaved = pcm.interleaved();
     let peak = peak_of(&interleaved);
     let mut res = RenderResult {
+        taps,
         index: offset,
         name,
         status: status_of(frames, peak, loop_marks.is_some()),
@@ -1391,7 +1459,7 @@ pub fn rip_sdfd_folder(
         };
         let mut last = None;
         for k in wanted {
-            let (res, pcm) = render_sdfd_one(archive, sound, k, rate, false);
+            let (res, pcm) = render_sdfd_one(archive, sound, k, rate, false, None);
             let file = if count > 1 { format!("{}_v{}", sanitize(&sound.name()), k + 1) } else { sanitize(&sound.name()) };
             if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
                 batch.write(&format!("{file}.wav"), &wav::encode(&pcm.interleaved(), 2, pcm.rate, wav_loops(pcm.loop_marks)))?;
@@ -1421,7 +1489,7 @@ fn sbin_kind(streamed: bool) -> &'static str {
 }
 
 /// Decodes one entry of a bank file at its own rate, looping where the game's engine loops it.
-pub fn render_sbin_one(archive: &SbinArchive, file: usize, entry: usize, keep_audio: bool) -> (RenderResult, Option<Pcm>) {
+pub fn render_sbin_one(archive: &SbinArchive, file: usize, entry: usize, keep_audio: bool, muted: Option<&[bool]>) -> (RenderResult, Option<Pcm>) {
     let Some(bank) = archive.files.get(file) else {
         return (RenderResult::error(entry, "", String::new(), "file index out of range".to_string()), None);
     };
@@ -1431,10 +1499,12 @@ pub fn render_sbin_one(archive: &SbinArchive, file: usize, entry: usize, keep_au
     };
     let frames = samples.len();
     let loop_marks = marks.map(|(start, end)| (start as i64, end as i64));
-    let pcm = Pcm { rate, channels: vec![samples], loop_marks };
+    let mut pcm = Pcm { rate, channels: vec![samples], loop_marks };
+    let taps = file_view(&mut pcm, muted);
     let peak = pcm.peak();
     let per_second = f64::from(rate.max(1));
     let mut res = RenderResult {
+        taps,
         index: entry,
         name,
         status: status_of(frames, peak, loop_marks.is_some()),
@@ -1468,7 +1538,7 @@ pub fn rip_sbin_file(
     let total = todo.len();
     let mut batch = Batch::open(out_root.join(sanitize(&bank.name)), format, progress, should_cancel)?;
     run_entries(&mut batch, todo, |batch, entry| {
-        let (res, pcm) = render_sbin_one(archive, file, entry, false);
+        let (res, pcm) = render_sbin_one(archive, file, entry, false, None);
         if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
             batch.write(&format!("{}.wav", sanitize(&res.name)), &wav::encode(&pcm.interleaved(), 1, pcm.rate, wav_loops(pcm.loop_marks)))?;
         }
@@ -1763,7 +1833,7 @@ mod dump {
                 continue;
             }
             let name = slot.name.clone().unwrap_or_else(|| format!("STRM_{index}"));
-            let (res, _) = render_strm_one(sdat, index, &name, false);
+            let (res, _) = render_strm_one(sdat, index, &name, false, None);
             line(out, "strm", &res);
         }
     }
@@ -1798,7 +1868,7 @@ mod dump {
                     let mut entries: Vec<usize> = (0..archive.entries.len()).collect();
                     entries.sort_by_key(|&i| archive.entries[i].index);
                     for i in entries {
-                        let (res, _) = render_dse_one(&archive, &archive.entries[i], 32728.0, false);
+                        let (res, _) = render_dse_one(&archive, &archive.entries[i], 32728.0, false, None);
                         line(&mut out, "dse", &res);
                     }
                 }

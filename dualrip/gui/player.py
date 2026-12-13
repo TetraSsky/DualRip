@@ -134,7 +134,8 @@ class PlayerBar(QFrame):
         marks = None
         if res.loop_start is not None:
             marks = (round(res.loop_start * rate), round(res.loop_end * rate))
-        if not audio.load(res.audio, rate, marks[0] if marks else None, marks[1] if marks else None):
+        start, end = (marks[0], marks[1]) if marks else (None, None)
+        if not audio.load(res.audio, rate, start, end, res.taps, res.owners, res.taps_step):
             return False
         self._set_loaded_key(key)
         self._rate = rate

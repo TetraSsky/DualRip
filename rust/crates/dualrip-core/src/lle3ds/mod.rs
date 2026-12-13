@@ -77,8 +77,9 @@ impl CtrProgram {
         hold_seconds: f64,
         learn: bool,
         forced: Vec<crate::choices::Forced>,
-    ) -> Result<Rendered, String> {
-        let mut r = CtrLleRenderer::new(self, sound_index, archive, groups, files, hold_seconds, learn, forced)?;
+        view: Option<crate::channels::Channels>,
+    ) -> Result<(Rendered, Option<crate::channels::Recorded>), String> {
+        let mut r = CtrLleRenderer::new(self, sound_index, archive, groups, files, hold_seconds, learn, forced, view)?;
         let mut pcm = Vec::new();
         while !r.finished {
             if let Some(block) = r.step(true)? {
@@ -86,7 +87,8 @@ impl CtrProgram {
             }
         }
         self.learned = r.learned();
-        Ok((pcm, r.loop_marks(), r.loop_detected()))
+        let recorded = r.recorded();
+        Ok(((pcm, r.loop_marks(), r.loop_detected()), recorded))
     }
 }
 

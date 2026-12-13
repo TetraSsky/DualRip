@@ -1,6 +1,7 @@
 //! The SDFD archive of a ROM: sounds by kind and block, the variants the game's state gives them, and their rendering by the game's driver.
 
 use super::{blocks, program_signature, reach, sample, Block, Sound, LEVEL_BANKS};
+use crate::channels::Channels;
 use crate::dse::Error;
 use crate::lle::sdfd::{DriverMap, Rendered, SdfdDriver};
 use std::collections::BTreeMap;
@@ -205,8 +206,8 @@ impl SdfdArchive {
             .collect()
     }
 
-    /// Renders one variant of a sound at a rate with the game's driver.
-    pub fn render(&self, index: usize, variant: usize, rate: f64) -> Result<Rendered, Error> {
+    /// Renders one variant of a sound at a rate with the game's driver, tapped and muted by the view when given.
+    pub fn render(&self, index: usize, variant: usize, rate: f64, view: Option<Channels>) -> Result<Rendered, Error> {
         let sound = self.sound(index).ok_or(Error::Truncated)?;
         let chosen = sound
             .variants
@@ -219,7 +220,7 @@ impl SdfdArchive {
             driver.set_branch(chosen.branch).map_err(text)?;
         }
         driver.play(sound.block, sound.id).map_err(text)?;
-        driver.render(rate).map_err(text)
+        driver.render(rate, view).map_err(text)
     }
 
     /// Returns the samples of one sample of a block as 16-bit values, with its rate and loop start, None when it cannot be read.

@@ -6,6 +6,7 @@ use super::dsp::{HleDsp, FRAME, SOURCES, STRUCTURES};
 use super::kernel::{Hooks, View};
 use super::player::{Player, SoundFile, REGION, REGION_SIZE};
 use super::CtrProgram;
+use crate::channels::{Channels, Recorded};
 use crate::choices::{forced_at, Forced};
 use crate::lle::driver::Mem;
 use crate::period::{digest, loop_end, Passes, Repetition};
@@ -981,6 +982,7 @@ impl CtrLleRenderer {
         hold_seconds: f64,
         learn: bool,
         forced: Vec<Forced>,
+        view: Option<Channels>,
     ) -> Result<CtrLleRenderer, String> {
         let a = program.addresses.clone().ok_or("the sound library was not found")?;
         let mut rules = Rules {
@@ -1054,6 +1056,7 @@ impl CtrLleRenderer {
         };
         // nothing is watched while the game boots
         let mut pl = Player::new(&program.image, &a, &mut super::kernel::NoHooks, archive, groups, files)?;
+        pl.p.k.dsp.channels = view;
         rules.lo = pl.data_lo;
         rules.hi = pl.data_hi;
         rules.park_at = pl.alloc(0x10);
@@ -1069,6 +1072,20 @@ impl CtrLleRenderer {
             r.finished = true;
         }
         Ok(r)
+    }
+
+    /// Returns the taps recorded over the emitted output, None without a recording channel view.
+    pub fn recorded(&mut self) -> Option<Recorded> {
+        let mut found = self.pl.p.k.dsp.channels.as_mut()?.recorded()?;
+        // the output starts where the sound began and stops where it was emitted
+        let step = found.step as u64;
+        let from = self.rules.begin.unwrap_or(0).div_ceil(step) as usize;
+        let count = self.emitted.div_ceil(step) as usize;
+        for tap in found.taps.iter_mut() {
+            *tap = tap.iter().skip(from).take(count).copied().collect();
+            tap.resize(count, 0);
+        }
+        Some(found)
     }
 
     /// What this render learned about the driver.

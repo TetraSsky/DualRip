@@ -51,8 +51,8 @@ impl WwiseSet {
         }
     }
 
-    /// Renders one variant of an event at the engine's output rate, reading media through read.
-    pub fn render_event(&self, event: u32, variant: usize, read: &mut ReadRange) -> Result<Mixed, Error> {
+    /// Renders one variant of an event at the engine's output rate, reading media through read, every voice tapped and the muted ones left out when muted flags are given.
+    pub fn render_event(&self, event: u32, variant: usize, read: &mut ReadRange, muted: Option<&[bool]>) -> Result<Mixed, Error> {
         let mut bytes: HashMap<MediaRef, Vec<u8>> = HashMap::new();
         let mut fetch = |media: &MediaRef, bytes: &mut HashMap<MediaRef, Vec<u8>>| -> Result<(), Error> {
             if !bytes.contains_key(media) {
@@ -80,6 +80,6 @@ impl WwiseSet {
             let wem = Wem::parse(data)?;
             Ok(Decoded { channels: wem.decode(data, media.layout()), rate: wem.rate })
         };
-        mix(&plan, &mut decode)
+        mix(&plan, &mut decode, muted)
     }
 }

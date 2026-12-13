@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyByteArray;
 
+use dualrip_core::channels::{Channels, Unit};
 use dualrip_core::ctr::render::LiveRenderer as CtrLive;
 use dualrip_core::dse::synth::LiveRenderer as DseLive;
 use dualrip_core::export::{self, SequenceRenderer};
@@ -22,6 +24,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Returns a step result as an int16 (frames, 2) array, or None.
 fn block(py: Python<'_>, out: Option<Vec<i16>>) -> PyResult<Option<Py<PyAny>>> {
     out.map(|samples| stereo_array(py, &samples)).transpose()
+}
+
+/// Returns the channel view of a unit name and the muted flags, None for no unit.
+pub fn view(unit: Option<&str>, muted: Vec<bool>) -> Option<Channels> {
+    unit.map(|name| Channels::new(Unit::parse(name), muted))
+}
+
+/// Taps of the last block of a channel view: an int16 (channels, frames) array and each channel's (track, program), -1 when unknown.
+type Taps = (Py<PyAny>, Vec<(i32, i32)>);
+
+/// Returns the taps of a channel view, None without a view.
+pub fn taps(py: Python<'_>, view: Option<&Channels>) -> PyResult<Option<Taps>> {
+    let Some(view) = view else { return Ok(None) };
+    Ok(Some((channels_array(py, &view.taps)?, view.owners.iter().map(|o| (o.track, o.program)).collect())))
+}
+
+/// Returns per channel samples of equal length as an int16 (channels, samples) array.
+pub fn channels_array(py: Python<'_>, taps: &[Vec<i16>]) -> PyResult<Py<PyAny>> {
+    let frames = taps.first().map_or(0, Vec::len);
+    let bytes: Vec<u8> = taps.iter().flat_map(|tap| tap.iter().flat_map(|v| v.to_le_bytes())).collect();
+    let numpy = py.import("numpy")?;
+    let flat = numpy.call_method1("frombuffer", (PyByteArray::new(py, &bytes), numpy.getattr("int16")?))?;
+    Ok(flat.call_method1("reshape", (taps.len(), frames))?.unbind())
 }
 
 /// Renderer of one SDAT sequence, by the ROM's driver or by the engine.
@@ -42,6 +67,18 @@ impl SdatRenderer {
     /// Returns the frame reached after rendering without output up to the target.
     fn fast_forward_to(&self, py: Python<'_>, target: i64) -> PyResult<i64> {
         py.detach(|| lock(&self.inner).fast_forward_to(target)).map_err(PyRuntimeError::new_err)
+    }
+
+    /// Sets the channel view of the mix: "voices" or "tracks" with the muted channels by number, None for the plain mix.
+    #[pyo3(signature = (unit=None, muted=Vec::new()))]
+    fn set_channels(&self, unit: Option<&str>, muted: Vec<bool>) {
+        lock(&self.inner).set_channels(view(unit, muted));
+    }
+
+    /// Returns the taps of the last produced block, None without a channel view.
+    #[getter]
+    fn taps(&self, py: Python<'_>) -> PyResult<Option<Taps>> {
+        taps(py, lock(&self.inner).channels())
     }
 
     /// Returns an independent copy at the same position.
@@ -144,6 +181,18 @@ impl CtrRenderer {
         py.detach(|| lock(&self.inner).fast_forward_to(target))
     }
 
+    /// Sets the channel view of the mix: "voices" or "tracks" with the muted channels by number, None for the plain mix.
+    #[pyo3(signature = (unit=None, muted=Vec::new()))]
+    fn set_channels(&self, unit: Option<&str>, muted: Vec<bool>) {
+        lock(&self.inner).ply.channels = view(unit, muted);
+    }
+
+    /// Returns the taps of the last produced block, None without a channel view.
+    #[getter]
+    fn taps(&self, py: Python<'_>) -> PyResult<Option<Taps>> {
+        taps(py, lock(&self.inner).ply.channels.as_ref())
+    }
+
     /// Returns an independent copy at the same position.
     fn snapshot(&self) -> CtrRenderer {
         CtrRenderer { inner: Mutex::new(lock(&self.inner).clone()) }
@@ -202,6 +251,18 @@ impl DseRenderer {
     /// Returns the frame reached after rendering without output up to the target.
     fn fast_forward_to(&self, py: Python<'_>, target: i64) -> i64 {
         py.detach(|| lock(&self.inner).fast_forward_to(target))
+    }
+
+    /// Sets the channel view of the mix: "voices" or "tracks" with the muted channels by number, None for the plain mix.
+    #[pyo3(signature = (unit=None, muted=Vec::new()))]
+    fn set_channels(&self, unit: Option<&str>, muted: Vec<bool>) {
+        lock(&self.inner).channels = view(unit, muted);
+    }
+
+    /// Returns the taps of the last produced block, None without a channel view.
+    #[getter]
+    fn taps(&self, py: Python<'_>) -> PyResult<Option<Taps>> {
+        taps(py, lock(&self.inner).channels.as_ref())
     }
 
     /// Returns an independent copy at the same position.

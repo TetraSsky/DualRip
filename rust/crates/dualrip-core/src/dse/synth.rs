@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::smdl::Event;
 use super::swdl::{Program, Split, Swdl};
 use super::voice::Voice;
+use crate::channels::{Channels, Owner, Recorded};
 
 /// Counts one skipped or silent note under its reason, in order of first occurrence.
 fn count_reason(stats: &mut Vec<(&'static str, usize)>, reason: &'static str) {
@@ -94,7 +95,12 @@ pub struct LiveRenderer {
     pub stats: Vec<(&'static str, usize)>,
     pub emitted: i64,
     pub finished: bool,
+    /// Channel view of the mix, by track only since voices take no hardware channel, None for the plain mix.
+    pub channels: Option<Channels>,
 }
+
+/// One mixed block: the whole mix, the mix without the muted channels, and each channel's mono samples by number.
+type Mixed = (Vec<[i16; 2]>, Vec<[i16; 2]>, Vec<Vec<i16>>);
 
 impl LiveRenderer {
     /// Starts a renderer at the first event of a sequence.
@@ -126,6 +132,7 @@ impl LiveRenderer {
             stats: Vec::new(),
             emitted: 0,
             finished: false,
+            channels: None,
         }
     }
 
@@ -140,10 +147,10 @@ impl LiveRenderer {
                 if dtick > 0 {
                     let samples = (self.out_rate as f64 * dtick as f64 * 60.0 / (self.bpm as f64 * self.tpqn as f64)) as i64;
                     self.cur_tick = event.tick();
-                    let block = self.mix(samples);
+                    let mixed = self.mix(samples);
                     self.voices.retain(|voice| !voice.dead);
-                    if let Some(block) = block {
-                        return self.emit(block, produce);
+                    if let Some(mixed) = mixed {
+                        return self.emit(mixed, produce);
                     }
                     continue;
                 }
@@ -161,11 +168,11 @@ impl LiveRenderer {
                 return None;
             }
             let chunk = (self.out_rate as f64 * DRAIN_CHUNK) as i64;
-            let block = self.mix(chunk);
+            let mixed = self.mix(chunk);
             self.drained += chunk;
             self.voices.retain(|voice| !voice.dead);
-            if let Some(block) = block {
-                return self.emit(block, produce);
+            if let Some(mixed) = mixed {
+                return self.emit(mixed, produce);
             }
         }
     }
@@ -178,35 +185,68 @@ impl LiveRenderer {
         self.emitted
     }
 
-    /// Mixes every live voice over a number of samples, scaled and clipped to i16.
-    fn mix(&mut self, samples: i64) -> Option<Vec<[i16; 2]>> {
+    /// Mixes every live voice over a number of samples, scaled and clipped to i16, the muted tracks left out of the second mix.
+    fn mix(&mut self, samples: i64) -> Option<Mixed> {
         if samples <= 0 {
             return None;
         }
-        let mut block = vec![[0f32; 2]; samples as usize];
-        for voice in self.voices.iter_mut() {
-            voice.render(samples as usize, &mut block);
-        }
+        let n = samples as usize;
         let master = self.master;
-        Some(
-            block
-                .iter()
-                .map(|frame| [(frame[0] * master).clamp(-32768.0, 32767.0) as i16, (frame[1] * master).clamp(-32768.0, 32767.0) as i16])
-                .collect(),
-        )
+        let clip = |block: &[[f32; 2]]| -> Vec<[i16; 2]> {
+            block.iter().map(|f| [(f[0] * master).clamp(-32768.0, 32767.0) as i16, (f[1] * master).clamp(-32768.0, 32767.0) as i16]).collect()
+        };
+        let mut block = vec![[0f32; 2]; n];
+        let Some(view) = self.channels.as_mut() else {
+            for voice in self.voices.iter_mut() {
+                voice.render(n, &mut block);
+            }
+            let out = clip(&block);
+            return Some((out.clone(), out, Vec::new()));
+        };
+        // each voice is mixed apart to be tapped under its track
+        view.begin(n);
+        let mut heard = vec![[0f32; 2]; n];
+        let mut alone = vec![[0f32; 2]; n];
+        for voice in self.voices.iter_mut() {
+            alone.iter_mut().for_each(|f| *f = [0.0; 2]);
+            voice.render(n, &mut alone);
+            let left: Vec<i64> = alone.iter().map(|f| (f[0] * master).round() as i64).collect();
+            let right: Vec<i64> = alone.iter().map(|f| (f[1] * master).round() as i64).collect();
+            let track = i32::from(voice.tid);
+            let program = usize::try_from(track).ok().and_then(|t| self.program.get(t)).copied().unwrap_or(-1);
+            let number = view.number(0, track);
+            view.tap(number, Owner { track, program }, &left, &right);
+            let keep = view.heard(number);
+            for k in 0..n {
+                block[k][0] += alone[k][0];
+                block[k][1] += alone[k][1];
+                if keep {
+                    heard[k][0] += alone[k][0];
+                    heard[k][1] += alone[k][1];
+                }
+            }
+        }
+        Some((clip(&block), clip(&heard), view.taps.clone()))
     }
 
-    /// Hands out a mixed block up to its last loud frame, the held silence going first.
-    fn emit(&mut self, block: Vec<[i16; 2]>, produce: bool) -> Option<Vec<i16>> {
-        let loud = block.iter().rposition(|frame| frame[0] != 0 || frame[1] != 0);
+    /// Hands out a mixed block up to the last loud frame of the whole mix, the held silence going first, the taps laid out the same.
+    fn emit(&mut self, (whole, block, taps): Mixed, produce: bool) -> Option<Vec<i16>> {
+        let loud = whole.iter().rposition(|frame| frame[0] != 0 || frame[1] != 0);
         let Some(last) = loud else {
             self.held += block.len();
+            if let Some(view) = self.channels.as_mut() {
+                // the silence is handed out with the next loud frame
+                view.discard();
+            }
             return None;
         };
         let count = self.held + last + 1;
         self.emitted += count as i64;
         let held = std::mem::replace(&mut self.held, block.len() - last - 1);
         if !produce {
+            if let Some(view) = self.channels.as_mut() {
+                view.discard();
+            }
             return None;
         }
         let mut out = vec![0i16; 2 * held];
@@ -214,6 +254,10 @@ impl LiveRenderer {
         for frame in &block[..=last] {
             out.push(frame[0]);
             out.push(frame[1]);
+        }
+        if let Some(view) = self.channels.as_mut() {
+            // the held silence, then the block's frames up to the last loud one
+            view.set_block(taps.into_iter().map(|tap| std::iter::repeat_n(0, held).chain(tap.into_iter().take(last + 1)).collect()).collect());
         }
         Some(out)
     }
@@ -300,10 +344,11 @@ impl LiveRenderer {
 
 /// Renders one sequence to interleaved stereo samples at the output rate.
 pub fn render(events: Arc<[Event]>, tpqn: u16, ntrk: usize, preset: Arc<Swdl>, bank: Arc<Swdl>, out_rate: u32, master: f64) -> Vec<i16> {
-    render_counted(events, tpqn, ntrk, preset, bank, out_rate, master).0
+    render_counted(events, tpqn, ntrk, preset, bank, out_rate, master, None).0
 }
 
 /// Renders one sequence as `render` does, with the skipped note counts by reason.
+#[allow(clippy::too_many_arguments)]
 pub fn render_counted(
     events: Arc<[Event]>,
     tpqn: u16,
@@ -312,16 +357,22 @@ pub fn render_counted(
     bank: Arc<Swdl>,
     out_rate: u32,
     master: f64,
-) -> (Vec<i16>, Vec<(&'static str, usize)>) {
+    view: Option<Channels>,
+) -> Counted {
     let mut live = LiveRenderer::new(events, tpqn, ntrk, preset, bank, out_rate, master);
+    live.channels = view;
     let mut out = Vec::new();
     while !live.finished {
         if let Some(block) = live.step(true) {
             out.extend_from_slice(&block);
         }
     }
-    (out, live.stats)
+    let taps = live.channels.as_mut().and_then(Channels::recorded);
+    (out, live.stats, taps)
 }
+
+/// A whole render: interleaved stereo samples, the skipped or silent notes by reason, and the taps of each track when a recording view was set.
+pub type Counted = (Vec<i16>, Vec<(&'static str, usize)>, Option<Recorded>);
 
 #[cfg(test)]
 mod tests {
