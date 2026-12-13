@@ -63,15 +63,24 @@ jobs:
           body: |
             ## DualRip ${{ github.ref_name }}
 
-            - Nintendo DS: SDAT (SSAR sound effects + SSEQ music) or **DSE** audio from a `.nds` that holds no SDAT (SMDL music, SEDL sound effects, SADL streams), with a faithful port of the driver's synth (no MIDI, no SoundFont).
+            - Nintendo DS: SDAT (SSAR sound effects + SSEQ music + STRM streams) or **DSE** audio from a `.nds` that holds no SDAT (SMDL music, SEDL sound effects, SADL streams), with a faithful port of the driver's synth (no MIDI, no SoundFont).
+            - Nintendo DS: **SDFD** sound data played through the ROM's own ARM7 sound driver, located by the shape of its code: music, jingles and effects, with the variants the loaded level and the music branch give them.
+            - Nintendo DS: **sample bank** files (headed PCM or IMA-ADPCM samples), each sample looped where the game's own engine loops it, the decisions read from the ARM9 program.
             - Nintendo 3DS: CSAR (sequence sounds, wave sounds, streams) or ROMs whose audio is only loose `.bcstm` streams with no `.bcsar` at all.
+            - Nintendo 3DS: games without a CSAR archive: **MCA** streams, MCA sound effect waves packed in ARC containers, and SREQ sound requests rendered the way the game plays them.
+            - Nintendo 3DS: games built on **Wwise** (soundbank version 72 and AKPK packages) open as events, banks and streams, each event rendered the way the engine plays it, one file per variant.
             - DS: accepts `.sdat` files or `.nds` ROMs. 3DS: accepts `.cia`/`.3ds` ROMs or a loose `.bcsar`.
-            - Decrypted 3DS images open with no setup; encrypted ones need a console boot ROM dump (`boot9.bin`) set in Settings (GUI) or `--boot9` (CLI).
+            - A DS sound found in a ROM is rendered by the ROM's own ARM7 sound driver, and a 3DS sequence by the game's own sound library, each run on an ARM interpreter, so nothing about the driver is guessed. Loose `.sdat`/`.bcsar` files, or games whose driver is not found, fall back to the built-in engines.
+            - The whole engine is Rust: the GUI reaches it through a Python module and `DualRip-cli` is a native binary, so both write the same files.
+            - Decrypted 3DS images open with no setup. Encrypted ones need a console boot ROM dump (`boot9.bin`) set in Settings (GUI) or `--boot9` (CLI).
             - For files holding several archives, pick several at once in the import dialog.
-            - Raw export: loop cut once the sound repeats for looping sequences, native rests kept, full release envelopes; loop points in manifest.csv and embedded in the WAV as a smpl chunk.
+            - Raw export: loop cut on the sequence's own loop points once the sound repeats, no duration cap, native rests kept, full release envelopes, loop points in manifest.csv and embedded in the WAV as a smpl chunk.
+            - Export format set in Settings (or `--format`): WAV, LWAV, BCWAV or STRM (16-bit PCM, loop in the header), so players that read looping headers can repeat and fade the loop.
+            - Sequences whose random draws pick a path or an instrument export one file per way they can play (`NAME_v1.wav`, `NAME_v2.wav`...) and list each way as a variant `v1`, `v2`... to play on its own. Draws that only vary a volume, a pitch or a timing stay random.
             - manifest.csv has the same columns in every format (`index, name, kind, bank, entry_volume, duration_s, peak, loop_start_s, loop_end_s, status`).
             - NULL/dynamic bank slots resolved automatically per entry (--bank-map to override).
             - GUI: archive browser with filter and grouping, preview player (seek / pause / loop on the sound's own loop points), multi-select batch export with a live log.
+            - Channel oscilloscope under the player (View > Channels, Ctrl+L): one scope per hardware voice or per sequence track, with mute and solo applied in the engine's own mix, and Export channels... writing one file per voice or track with only it in the mix.
             - One live preview path for every sequenced format (SSAR, SSEQ, CSEQ, SMDL, SEDL): seeking lands instantly and the panel shows the real duration before the first sample is played. Streams and 3DS wave sounds play one-shot.
             - 3DS multi-channel streams are exposed as stereo layers (`c0-1`, `c2-3`, ...), each playable and exportable on its own, as a single multichannel WAV, or both.
             - 3DS per-group variants are never guessed: `--group NAME` (or the Settings field) picks one, `--group-all` (or the export checkbox) writes one file per candidate group as `NAME__GROUP.wav`.
@@ -85,7 +94,7 @@ jobs:
               - macOS Apple Silicon (`DualRip-macos-arm64`, `DualRip-cli-macos-arm64`) and macOS Intel (`DualRip-macos-x86_64`, `DualRip-cli-macos-x86_64`).
             (The `-cli` builds are the command line only). From source: a Rust toolchain, then `pip install .[gui]`.
             **Linux/macOS**: the download has no execute bit set — run `chmod +x DualRip-*` first.
-            **macOS**: the binary is unsigned, so Gatekeeper will refuse the first launch; right-click > Open, or if that's not offered, run `xattr -d com.apple.quarantine DualRip-macos-*` in Terminal.
+            **macOS**: the binary is unsigned, so Gatekeeper will refuse the first launch. Right-click > Open, or if that's not offered, run `xattr -d com.apple.quarantine DualRip-macos-*` in Terminal.
 
             Engine is a port of the FSS/NCSF SSEQ player - credits in the README !
 

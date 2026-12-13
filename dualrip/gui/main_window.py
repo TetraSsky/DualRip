@@ -2,8 +2,8 @@
 
 import os
 from collections import OrderedDict
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QPalette
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -2641,16 +2641,27 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage('Settings saved.')
 
     def show_about(self):
-        """Shows the About dialog."""
-        QMessageBox.about(
-            self,
-            'About DualRip',
+        """Shows the About dialog, with a button that opens the project page."""
+        box = QMessageBox(self)
+        box.setWindowTitle('About DualRip')
+        box.setIconPixmap(self.windowIcon().pixmap(64, 64))
+        box.setTextFormat(Qt.RichText)
+        box.setText(
             f'<b>DualRip {__version__}</b><br>'
-            'Nintendo DS SDAT sound-effect (SSAR) and music (SSEQ) ripper,<br>'
-            'and Nintendo 3DS CSAR ripper (CSEQ sequences, CWSD wave sounds, BCSTM streams).<br><br>'
-            'Playback core is a Python port of the FeOS Sound System (fincs), as adapted by Naram Qashat (CyberBotX) for the NCSF player (in_xsf). '
-            'Driver tables originate from disassembly of Nintendo\'s NNS sound driver by those authors.',
+            'Nintendo DS and 3DS sound ripper: sequences, wave sounds, samples and streams to WAV, '
+            'rendered by emulating each console\'s sound driver.<br><br>'
+            'DS: SDAT (SSEQ, SSAR, STRM), DSE, SDFD and sample banks.<br>'
+            '3DS: CSAR (CSEQ, CWSD, BCSTM), Wwise soundbanks, MCA streams and SREQ requests.<br><br>'
+            'The DS engine is a port of the FeOS Sound System (fincs), as adapted by Naram Qashat (CyberBotX) for the NCSF player (in_xsf). '
+            'Driver tables originate from disassembly of Nintendo\'s NNS sound driver by those authors.<br><br>'
+            f'<a href="https://github.com/TetraSsky/DualRip">https://github.com/TetraSsky/DualRip</a>'
         )
+        box.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        github = box.addButton('Open GitHub', QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Close)
+        box.exec()
+        if box.clickedButton() is github:
+            QDesktopServices.openUrl(QUrl("https://github.com/TetraSsky/DualRip"))
 
     def closeEvent(self, event):
         """Cancels the preview and shuts down the audio output before closing."""
