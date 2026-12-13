@@ -94,7 +94,8 @@ fn preview_variables(sdat: &SdatFile, blob: &[u8], entry: &SeqEntry, bank_id: us
 
 /// Returns the live renderer of one SDAT entry with its bank and variables chosen.
 #[pyfunction]
-#[pyo3(signature = (sdat, blob, entry, bank_id, rate, variables=None))]
+#[pyo3(signature = (sdat, blob, entry, bank_id, rate, variables=None, variant=None))]
+#[allow(clippy::too_many_arguments)]
 fn sequence_renderer(
     py: Python<'_>,
     sdat: &SdatFile,
@@ -103,10 +104,12 @@ fn sequence_renderer(
     bank_id: usize,
     rate: f64,
     variables: Option<(u8, i16)>,
+    variant: Option<usize>,
 ) -> PyResult<SdatRenderer> {
     let core = entry.core();
     let vars: Vec<(u8, i16)> = variables.into_iter().collect();
-    let renderer = py.detach(|| export::sequence_renderer(&sdat.inner, blob, &core, bank_id, rate, &vars)).map_err(PyValueError::new_err)?;
+    let forced = crate::sdat::forced_draws(blob, &core, variant);
+    let renderer = py.detach(|| export::sequence_renderer(&sdat.inner, blob, &core, bank_id, rate, &vars, &forced)).map_err(PyValueError::new_err)?;
     Ok(SdatRenderer { inner: Mutex::new(renderer) })
 }
 

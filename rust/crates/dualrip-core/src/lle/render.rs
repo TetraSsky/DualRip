@@ -7,6 +7,7 @@ use super::cpu::{CpuError, CpuResult};
 use super::driver::{Driver, Mem, Watch, DATA, SHARED};
 use super::locate::Entry;
 use super::mixer::{Voice, Waves};
+use crate::choices::Forced;
 use crate::period::{digest, loop_end, Passes, Repetition};
 use crate::sdat::cprims::SECONDS_PER_CLOCK;
 use crate::sdat::sequencer::{sequence_variables, Player};
@@ -391,6 +392,7 @@ impl LleRenderer {
         lead: u32,
         hold_seconds: f64,
         variables: &[(u8, i16)],
+        forced: &[Forced],
     ) -> CpuResult<LleRenderer> {
         let player = entry.players;
         let tracks_at = player + 16 * PLAYER_SIZE;
@@ -402,7 +404,9 @@ impl LleRenderer {
         d.hw.watch_range = (voices_at, tracks_at + 32 * TRACK_SIZE);
         let (rnd_vars, heard_vars, low_vars) = sequence_variables(blob, offset as usize);
         let (rnd_vars, heard_vars, low_vars) = (Arc::new(rnd_vars), Arc::new(heard_vars), Arc::new(low_vars));
-        d.hw.watch = Some(TrackWatch { tracks_at, voices_at, player, rnd_vars, heard_vars, low_vars, ..TrackWatch::default() });
+        let mut passes = Passes::default();
+        passes.forced = forced.to_vec();
+        d.hw.watch = Some(TrackWatch { tracks_at, voices_at, player, rnd_vars, heard_vars, low_vars, passes, ..TrackWatch::default() });
         d.start(seq_at, offset, bank_at, volume_db, prio)?;
         for &(var, value) in variables {
             let at = if var < 16 { 0x20 + 2 * u32::from(var) } else { 0x260 + 2 * (u32::from(var) - 16) };
@@ -1159,6 +1163,7 @@ mod tests {
                             44100.0,
                             2,
                             2.0,
+                            &[],
                             &[],
                         )
                     };

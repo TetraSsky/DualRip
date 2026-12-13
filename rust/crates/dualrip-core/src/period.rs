@@ -185,6 +185,8 @@ pub struct Passes {
     entered: HashMap<Vec<i64>, i64>,
     /// Output sample where the sound's loop starts once found.
     pub loop_from: Option<i64>,
+    /// Values the draws return instead of random ones, by drawing command.
+    pub forced: Vec<crate::choices::Forced>,
 }
 
 impl Passes {
@@ -246,6 +248,9 @@ impl Passes {
 
     /// Returns the value of the next draw of track t at read position at.
     pub fn draw(&mut self, t: u32, at: u32, value: u32, now: i64) -> u32 {
+        if let Some(raw) = crate::choices::forced_at(&self.forced, at as usize) {
+            return raw;
+        }
         let n = {
             let c = self.count.entry((t, at)).or_insert(0);
             *c += 1;

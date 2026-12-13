@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use dualrip_core::bankmap::{self, Target};
+use dualrip_core::choices::{choices, Choices, Forced, Format};
 use dualrip_core::open::{self, RomSdat as CoreRomSdat};
 use dualrip_core::sdat::info::{ArcId, SeqArcView};
 use dualrip_core::sdat::Sdat;
@@ -309,6 +310,23 @@ fn parse_bank_map(text: &str) -> PyResult<Vec<(usize, Vec<usize>)>> {
     bankmap::parse_bank_map(text).map_err(PyValueError::new_err)
 }
 
+/// Returns the random choices of the sequence an entry starts in blob.
+fn entry_choices(blob: &[u8], entry: &dualrip_core::export::SeqEntry) -> Choices {
+    entry.offset.map(|offset| choices(Format::Sseq, blob, offset)).unwrap_or_default()
+}
+
+/// Returns the values the draws of an entry return in a variant of its random choices, none without a variant.
+pub fn forced_draws(blob: &[u8], entry: &dualrip_core::export::SeqEntry, variant: Option<usize>) -> Vec<Forced> {
+    variant.map(|k| entry_choices(blob, entry).forced(k)).unwrap_or_default()
+}
+
+/// Returns what each variant of an entry's random choices picks, empty when it makes no choice.
+#[pyfunction]
+fn sequence_variants(blob: &[u8], entry: &SeqEntry) -> Vec<String> {
+    let found = entry_choices(blob, &entry.core());
+    (0..found.variants.len()).map(|k| found.label(k)).collect()
+}
+
 /// Registers the SDAT classes and functions on the module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SdatFile>()?;
@@ -319,5 +337,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RomSdat>()?;
     m.add_function(wrap_pyfunction!(find_sdats_in_rom, m)?)?;
     m.add_function(wrap_pyfunction!(parse_bank_map, m)?)?;
+    m.add_function(wrap_pyfunction!(sequence_variants, m)?)?;
     Ok(())
 }

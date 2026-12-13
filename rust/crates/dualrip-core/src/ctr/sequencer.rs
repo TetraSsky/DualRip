@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::choices::{forced_at, Forced};
 use crate::ctr::cbnk::Region;
 use crate::ctr::cprims::*;
 use crate::ctr::voice::Voice;
@@ -450,6 +451,8 @@ pub struct Player {
     pub now_sample: i64,
     pub variables: [i32; 32],
     pub rng: Rng,
+    /// Values the draws return instead of random ones, by drawing command.
+    pub forced: Vec<Forced>,
     pub tracks: Vec<Track>,
     pub active: Vec<usize>,
     pub voices: Vec<Voice>,
@@ -480,11 +483,18 @@ impl Player {
             now_sample: 0,
             variables: [-1; 32],
             rng: Rng::default(),
+            forced: Vec::new(),
             tracks: (0..16).map(|_| Track::default()).collect(),
             active: Vec::new(),
             voices: vec![Voice::default(); NUM_VOICES],
             unapplied: HashMap::new(),
         }
+    }
+
+    /// Returns the next random value, or the value forced for the drawing command read up to position at.
+    pub fn draw(&mut self, at: usize) -> u32 {
+        let random = self.rng.calc();
+        forced_at(&self.forced, at).unwrap_or(random)
     }
 
     /// Notes one command the driver could not apply.
@@ -1148,7 +1158,7 @@ impl Track {
                         ply.note_unapplied("_r_span0");
                         self.over_value = low;
                     } else {
-                        let draw = ply.rng.calc() as i32;
+                        let draw = ply.draw(self.pos) as i32;
                         self.over_value = (draw - cdiv(draw, span) * span) + low;
                     }
                 } else {
@@ -1206,7 +1216,7 @@ impl Track {
                         current = if value < 0 { s16(current >> (-value)) } else { s16(current << value) };
                     }
                     0x86 => {
-                        let draw = ply.rng.calc() as i32;
+                        let draw = ply.draw(self.pos) as i32;
                         current = if value < 0 { -(draw % (-value + 1)) } else { draw % (value + 1) };
                     }
                     0x87 => current = s16(current & value),

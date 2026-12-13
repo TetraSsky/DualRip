@@ -76,8 +76,9 @@ impl CtrProgram {
         files: &[player::SoundFile],
         hold_seconds: f64,
         learn: bool,
+        forced: Vec<crate::choices::Forced>,
     ) -> Result<Rendered, String> {
-        let mut r = CtrLleRenderer::new(self, sound_index, archive, groups, files, hold_seconds, learn)?;
+        let mut r = CtrLleRenderer::new(self, sound_index, archive, groups, files, hold_seconds, learn, forced)?;
         let mut pcm = Vec::new();
         while !r.finished {
             if let Some(block) = r.step(true)? {

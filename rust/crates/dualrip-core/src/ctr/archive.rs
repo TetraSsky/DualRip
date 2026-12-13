@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::choices::{choices, Choices, Forced, Format};
 use crate::ctr::arcfile::{self, Member};
 use crate::ctr::cbnk::Region;
 use crate::ctr::crypto::Boot9;
@@ -219,6 +220,8 @@ pub struct CtrArchive {
     variants: HashMap<u32, crate::ctr::sound::Contents>,
     /// Whether the driver has learnt from the archive's sequences.
     learnt: bool,
+    /// Random choices of each sequence read so far, by sound index, shared with the readers.
+    choices: Arc<Mutex<HashMap<usize, Arc<Choices>>>>,
 }
 
 impl CtrArchive {
@@ -262,6 +265,7 @@ impl CtrArchive {
             files: None,
             variants,
             learnt: false,
+            choices: Arc::default(),
         }
     }
 
@@ -410,6 +414,7 @@ impl CtrArchive {
             files: None,
             variants: HashMap::new(),
             learnt: false,
+            choices: Arc::default(),
         }
     }
 
@@ -509,6 +514,7 @@ impl CtrArchive {
             files: None,
             variants: HashMap::new(),
             learnt: false,
+            choices: Arc::default(),
         }
     }
 
@@ -552,6 +558,7 @@ impl CtrArchive {
             files: None,
             variants: self.variants.clone(),
             learnt: true,
+            choices: self.choices.clone(),
         }
     }
 
@@ -602,8 +609,48 @@ impl CtrArchive {
         Some((bank, variants))
     }
 
-    /// Returns the number of draws a request sound has, one when it does not draw.
+    /// Returns the random choices of a sequence, none for another sound or an unreadable sequence.
+    pub fn sequence_choices(&self, sound: &Sound) -> Arc<Choices> {
+        if sound.kind_label() != "seq" {
+            return Arc::default();
+        }
+        if let Some(found) = self.choices.lock().unwrap().get(&sound.index) {
+            return found.clone();
+        }
+        let found = Arc::new(self.sequence_blob(sound).map(|blob| choices(Format::Cseq, &blob, sound.start_offset as usize)).unwrap_or_default());
+        self.choices.lock().unwrap().insert(sound.index, found.clone());
+        found
+    }
+
+    /// Returns what layer k of a sound picks: the regions of a request's draw and their weight, or what a variant of an event or a sequence chooses.
+    pub fn layer_label(&self, sound: &Sound, k: usize) -> String {
+        match sound.kind_label() {
+            "seq" => self.sequence_choices(sound).label(k),
+            "evt" => match (&self.wwise, sound.wwise) {
+                (Some(set), Some(WwiseItem::Event(event))) => set.project.variant_label(event, k),
+                _ => String::new(),
+            },
+            "req" => {
+                let (Some((request, _)), Some((number, draws))) = (self.request_of(sound), self.request_regions(sound)) else { return String::new() };
+                let bank = &self.sound_banks[number].1;
+                let Some(regions) = draws.get(k) else { return String::new() };
+                // a draw plays the weighted region it picks, along the regions that always play
+                let name = |index: &usize| bank.regions[*index].wave.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+                let weighted: Vec<String> = regions.iter().filter(|&&i| bank.regions[i].weight > 0).map(name).collect();
+                let picked = if weighted.is_empty() { regions.iter().map(name).collect() } else { weighted };
+                let weight: u32 = regions.iter().map(|&i| u32::from(bank.regions[i].weight)).sum();
+                let total = bank.program(request.program).map_or(0, |program| program.draw_total);
+                format!("{}, weight {weight} of {total}", picked.join(", "))
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Returns the number of draws of a request, of variants of an event or of random choices of a sequence, one when it has none.
     pub fn request_variants(&self, sound: &Sound) -> usize {
+        if sound.kind_label() == "seq" {
+            return self.sequence_choices(sound).count();
+        }
         if let (Some(set), Some(WwiseItem::Event(event))) = (&self.wwise, sound.wwise) {
             return set.project.variants(event);
         }
@@ -774,10 +821,10 @@ impl CtrArchive {
     }
 
     /// Returns the sequence rendered by the game's own driver, or None to let the engine render it.
-    fn render_lle(&mut self, sound: &Sound) -> Option<Rendered> {
+    fn render_lle(&mut self, sound: &Sound, forced: &[Forced]) -> Option<Rendered> {
         self.driver.as_ref()?.get()?.lock().unwrap().addresses.as_ref()?;
         self.learn_driver();
-        self.render_lle_for(sound, false)
+        self.render_lle_for(sound, false, forced)
     }
 
     /// Plays the archive's sequences in index order to learn the driver's timing.
@@ -795,12 +842,12 @@ impl CtrArchive {
                 Some(program) if program.lock().unwrap().knows_driver() => return,
                 Some(_) => {}
             }
-            let _ = self.render_lle_for(sound, true);
+            let _ = self.render_lle_for(sound, true, &[]);
         }
     }
 
     /// Renders one sequence with the game's own driver, or None when the driver cannot render it.
-    fn render_lle_for(&mut self, sound: &Sound, learn: bool) -> Option<Rendered> {
+    fn render_lle_for(&mut self, sound: &Sound, learn: bool, forced: &[Forced]) -> Option<Rendered> {
         let csar = self.csar.clone()?;
         if self.files.is_none() {
             self.files = Some(crate::lle3ds::SoundFiles::new(&self.groups));
@@ -811,7 +858,7 @@ impl CtrArchive {
         let driver = self.driver.clone()?;
         let program = driver.get()?;
         let mut program = program.lock().unwrap();
-        let (pcm, marks, _looped) = program.render(sound.index as u32, csar.data(), &groups, &files, 2.0, learn).ok()?;
+        let (pcm, marks, _looped) = program.render(sound.index as u32, csar.data(), &groups, &files, 2.0, learn, forced.to_vec()).ok()?;
         let left: Vec<i16> = pcm.iter().step_by(2).copied().collect();
         let right: Vec<i16> = pcm.iter().skip(1).step_by(2).copied().collect();
         let loop_points = marks.map(|(start, end)| (start as u32, end as u32));
@@ -819,14 +866,30 @@ impl CtrArchive {
     }
 
     /// Renders one sequence with the engine, recording its empty body and note counts in stats.
-    fn render_engine(&mut self, sound: &Sound, rate: f64, stats: &mut RenderStats, count_unapplied: bool) -> Result<Rendered, Error> {
+    fn render_engine(
+        &mut self,
+        sound: &Sound,
+        rate: f64,
+        stats: &mut RenderStats,
+        count_unapplied: bool,
+        forced: &[Forced],
+    ) -> Result<Rendered, Error> {
         let ctx = self.ctx.as_ref().ok_or(Error::Truncated)?;
         let blob = parse_cseq(ctx.file_bytes(sound.file_id, "seq")?)?.blob;
         stats.body_empty = blob.get(sound.start_offset as usize) == Some(&CSEQ_FIN);
         let bank = Arc::new(SoundBank::new(ctx.clone(), sound.bank_ids.clone()));
         let priority = if sound.channel_prio == 0 { 64 } else { sound.channel_prio };
-        let rendered =
-            render_entry(blob, bank.clone(), sound.start_offset as usize, rate, i32::from(priority), 2.0, 2, i32::from(sound.volume.unwrap_or(127)));
+        let rendered = render_entry(
+            blob,
+            bank.clone(),
+            sound.start_offset as usize,
+            rate,
+            i32::from(priority),
+            2.0,
+            2,
+            i32::from(sound.volume.unwrap_or(127)),
+            forced.to_vec(),
+        );
         if let Some(error) = bank.error.lock().unwrap().take() {
             return Err(error);
         }
@@ -884,14 +947,16 @@ impl CtrArchive {
                 Ok(Rendered { native_rate: rate as u32, channels: vec![left, right], loop_points: None })
             }
             "seq" => {
-                if let Some(rendered) = self.render_lle(sound) {
+                // a variant forces the values of the sequence's random choices
+                let forced = layer.map(|k| self.sequence_choices(sound).forced(k)).unwrap_or_default();
+                if let Some(rendered) = self.render_lle(sound, &forced) {
                     // a silent driver render takes its note counts from the engine
                     if rendered.channels.iter().all(|channel| channel.iter().all(|&value| value == 0)) {
-                        self.render_engine(sound, rate, stats, false)?;
+                        self.render_engine(sound, rate, stats, false, &forced)?;
                     }
                     return Ok(rendered);
                 }
-                self.render_engine(sound, rate, stats, true)
+                self.render_engine(sound, rate, stats, true, &forced)
             }
             _ => {
                 let ctx = self.ctx.as_ref().ok_or(Error::Truncated)?;

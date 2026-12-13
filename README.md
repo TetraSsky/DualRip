@@ -22,6 +22,7 @@
 - One loop iteration per sound or song, full release envelopes, native rests preserved.
 - Loop points in `manifest.csv` and embedded in the WAV as a `smpl` chunk.
 - Export format set in Settings (or `--format`): WAV, LWAV (the same file under a looping extension), BCWAV or STRM (16-bit PCM, loop in the header), so players that read looping headers can repeat and fade the loop.
+- Sequences whose random draws pick a path or an instrument (a voice line among several, a footstep among five) export one file per way they can play (`NAME_v1.wav`, like the `NAME_c0-1.wav` layers of multi-channel streams), and list each way as a variant `v1`, `v2`... to play on its own. DS and 3DS, on the engine and on the game's own driver alike. Draws that only vary a volume, a pitch or a timing stay random.
 - 3DS streams decode bit-exact: BCSTM, and for games without a CSAR archive the MCA streams and the MCA sound effect waves packed in ARC containers. Sequences and wave sounds render through the same raw-export policy as NDS.
 - 3DS games built on Wwise (soundbank version 72 and AKPK packages) open as events, banks and streams; each event renders the way the engine plays it, one file per variant.
 - DS games with SDFD sound data play through the ROM's own ARM7 sound driver, located by the shape of its code: music, jingles and effects by block, with the variants the loaded level and the music branch give them.

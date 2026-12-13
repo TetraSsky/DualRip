@@ -176,7 +176,8 @@ fn overrides(map: Option<Vec<(usize, Vec<usize>)>>) -> Vec<(usize, Vec<usize>)> 
 
 /// Renders one SDAT entry with its audio.
 #[pyfunction]
-#[pyo3(signature = (sdat, seqarc, entry, rate=44100.0, resolver=None, variables=None))]
+#[pyo3(signature = (sdat, seqarc, entry, rate=44100.0, resolver=None, variables=None, variant=None))]
+#[allow(clippy::too_many_arguments)]
 fn render_one(
     py: Python<'_>,
     sdat: &SdatFile,
@@ -185,14 +186,16 @@ fn render_one(
     rate: f64,
     resolver: Option<&BankResolver>,
     variables: Option<(u8, i16)>,
+    variant: Option<usize>,
 ) -> PyResult<RenderResult> {
     let core_entry = entry.core();
     let vars: Vec<(u8, i16)> = variables.into_iter().collect();
+    let forced = crate::sdat::forced_draws(seqarc.blob_bytes(), &core_entry, variant);
     let res = match resolver {
-        Some(resolver) => py.detach(|| export::render_one(&sdat.inner, seqarc.blob_bytes(), &core_entry, rate, &resolver.inner, &vars)),
+        Some(resolver) => py.detach(|| export::render_one(&sdat.inner, seqarc.blob_bytes(), &core_entry, rate, &resolver.inner, &vars, &forced)),
         None => {
             let own = BankResolver::new_for(sdat, seqarc);
-            py.detach(|| export::render_one(&sdat.inner, seqarc.blob_bytes(), &core_entry, rate, &own.inner, &vars))
+            py.detach(|| export::render_one(&sdat.inner, seqarc.blob_bytes(), &core_entry, rate, &own.inner, &vars, &forced))
         }
     };
     result(py, res)

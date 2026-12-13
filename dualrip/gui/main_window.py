@@ -53,6 +53,7 @@ from .._core import (
     SbinArchive,
     SdfdArchive,
     render_sbin_one,
+    sequence_variants,
     render_sdfd_one,
     render_sdfd_sample,
     parse_bank_map,
@@ -828,6 +829,18 @@ class MainWindow(QMainWindow):
             def _set_sdat(item):
                 item.setData(0, ROLE_SDAT, sdat_key)
 
+            def add_ds_variants(it, kind, arc_id, index, labels):
+                """Adds one child per variant of a sequence's random choices, each playing like its sound with the choices forced."""
+                for k, text in enumerate(labels if len(labels) > 1 else []):
+                    child = QTreeWidgetItem([f'v{k + 1}', '', text])
+                    child.setData(0, ROLE_KIND, kind)
+                    if arc_id is not None:
+                        child.setData(0, ROLE_ARC, arc_id)
+                    child.setData(0, ROLE_INDEX, index)
+                    child.setData(0, ROLE_LAYER, k)
+                    _set_sdat(child)
+                    it.addChild(child)
+
             cat_arcs = QTreeWidgetItem(['Sequence Archives (SSAR)', '', f'{n_arcs}'])
             cat_arcs.setData(0, ROLE_KIND, 'cat')
             _set_sdat(cat_arcs)
@@ -847,12 +860,15 @@ class MainWindow(QMainWindow):
                     bank = str(e.bank_id)
                     if sdat.bank_is_null(e.bank_id):
                         bank += ' (auto)'
-                    it = QTreeWidgetItem([e.name, str(e.index), f'bank {bank}'])
+                    labels = sequence_variants(seqarc.blob, e)
+                    info = f'bank {bank}' + (f', {len(labels)} variants' if len(labels) > 1 else '')
+                    it = QTreeWidgetItem([e.name, str(e.index), info])
                     it.setData(0, ROLE_KIND, 'entry')
                     it.setData(0, ROLE_ARC, arc_id)
                     it.setData(0, ROLE_INDEX, e.index)
                     _set_sdat(it)
                     self._item_index[(sdat_key, arc_id, e.index)] = it
+                    add_ds_variants(it, 'entry', arc_id, e.index, labels)
                     top.addChild(it)
                     playable += 1
                 top.setText(2, f'{playable} entries' + unused_suffix(unused))
@@ -869,11 +885,16 @@ class MainWindow(QMainWindow):
                     bank = f'bank {bank_id}'
                     if sdat.bank_is_null(bank_id):
                         bank += ' (auto)'
+                seqarc = sdat.sequence(sid)
+                labels = sequence_variants(seqarc.blob, seqarc.entries[0]) if seqarc is not None and seqarc.entries else []
+                if len(labels) > 1:
+                    bank = f'{bank}, {len(labels)} variants' if bank else f'{len(labels)} variants'
                 it = QTreeWidgetItem([name, str(sid), bank])
                 it.setData(0, ROLE_KIND, 'seq')
                 it.setData(0, ROLE_INDEX, sid)
                 _set_sdat(it)
                 self._item_index[(sdat_key, ('SSEQ', sid), sid)] = it
+                add_ds_variants(it, 'seq', None, sid, labels)
                 cat_seq.addChild(it)
             sdat_root.addChild(cat_seq)
 
@@ -951,20 +972,10 @@ class MainWindow(QMainWindow):
                 self._item_index[(sdat_key, 'ctr', s.index, k)] = child
                 it.addChild(child)
 
-        def add_request(parent, folder, s):
-            """Adds a SREQ request under its table, with one child per draw when its program draws among weighted regions."""
-            info = arch.request_info(s)
-            bank = info[3] if info is not None else None
-            add_centry(parent, folder, s, '' if bank is None else f'bank {bank:03d}')
-            draws = info[5] if info is not None else []
-            if len(draws) < 2:
-                return
-            it = parent.child(parent.childCount() - 1)
-            for k, regions in enumerate(draws):
-                # a draw plays the weighted region it picks, along the regions that always play
-                picked = [name for _wave, name, weight in regions if weight] or [name for _wave, name, _weight in regions]
-                weight = sum(weight for _wave, _name, weight in regions)
-                child = QTreeWidgetItem([', '.join(picked), '', f'draw {k + 1}, weight {weight} of {info[4]}'])
+        def add_layers(it, folder, s, count):
+            """Adds one child per draw of a request or variant of an event or a sequence, named like a stream's channel pairs and saying what it picks."""
+            for k in range(count if count > 1 else 0):
+                child = QTreeWidgetItem([layer_label(arch, s, k), '', arch.layer_label(s, k)])
                 child.setData(0, ROLE_KIND, 'cstrmlayer')
                 child.setData(0, ROLE_ARC, folder)
                 child.setData(0, ROLE_INDEX, s.index)
@@ -973,24 +984,27 @@ class MainWindow(QMainWindow):
                 self._item_index[(sdat_key, 'ctr', s.index, k)] = child
                 it.addChild(child)
 
+        def add_request(parent, folder, s):
+            """Adds a SREQ request under its table, with one child per draw when its program draws among weighted regions."""
+            info = arch.request_info(s)
+            bank = info[3] if info is not None else None
+            add_centry(parent, folder, s, '' if bank is None else f'bank {bank:03d}')
+            add_layers(parent.child(parent.childCount() - 1), folder, s, arch.request_variants(s))
+
         def add_event(parent, folder, s):
             """Adds a Wwise event under its bank, with one child per variant when the game's variables or random picks change what it plays."""
-            info = arch.event_info(s)
-            labels = info[2] if info is not None else []
-            variants = len(labels)
+            variants = arch.request_variants(s)
             add_centry(parent, folder, s, f'{variants} variants' if variants > 1 else '')
-            if variants < 2:
-                return
-            it = parent.child(parent.childCount() - 1)
-            for k in range(variants):
-                child = QTreeWidgetItem([f'variant {k + 1}', '', labels[k]])
-                child.setData(0, ROLE_KIND, 'cstrmlayer')
-                child.setData(0, ROLE_ARC, folder)
-                child.setData(0, ROLE_INDEX, s.index)
-                child.setData(0, ROLE_LAYER, k)
-                child.setData(0, ROLE_SDAT, sdat_key)
-                self._item_index[(sdat_key, 'ctr', s.index, k)] = child
-                it.addChild(child)
+            add_layers(parent.child(parent.childCount() - 1), folder, s, variants)
+
+        def add_sequence(parent, folder, s):
+            """Adds a sequence under its sound set, with one child per variant when its random choices change what it plays."""
+            variants = arch.request_variants(s)
+            info = bank_info(s)
+            if variants > 1:
+                info = f'{info}, {variants} variants' if info else f'{variants} variants'
+            add_centry(parent, folder, s, info)
+            add_layers(parent.child(parent.childCount() - 1), folder, s, variants)
 
         def bank_info(s):
             """Returns the info text for the bank references of a CSEQ."""
@@ -1019,7 +1033,10 @@ class MainWindow(QMainWindow):
                 top.setData(0, ROLE_KFILTER, kfilter)
                 top.setData(0, ROLE_SDAT, sdat_key)
                 for s in members:
-                    add_centry(top, folder, s, bank_info(s) if kfilter == 'sequence' else '')
+                    if kfilter == 'sequence':
+                        add_sequence(top, folder, s)
+                    else:
+                        add_centry(top, folder, s)
                 cat.addChild(top)
             root.addChild(cat)
             return len(groups)
@@ -1205,7 +1222,7 @@ class MainWindow(QMainWindow):
                     it.setData(0, ROLE_SDAT, sdat_key)
                     self._item_index[(sdat_key, 'sdfd', s.index)] = it
                     for k, text in enumerate(labels if len(labels) > 1 else []):
-                        child = QTreeWidgetItem([f'variant {k + 1}', '', text])
+                        child = QTreeWidgetItem([f'v{k + 1}', '', text])
                         child.setData(0, ROLE_KIND, 'sfvar')
                         child.setData(0, ROLE_ARC, key)
                         child.setData(0, ROLE_INDEX, s.index)
@@ -1480,7 +1497,7 @@ class MainWindow(QMainWindow):
         """Returns the cache key of the current playable item, or None."""
         _sd, sk, seqarc, entry = self._current_playable()
         if entry is not None:
-            return self._cache_key(sk, seqarc, entry)
+            return self._cache_key(sk, seqarc, entry, self._current_ds_variant())
         _arch, sk, sound = self._current_ctr_sound()
         if sound is not None:
             return self._ctr_cache_key(sk, sound, self._current_ctr_layer())
@@ -1530,7 +1547,10 @@ class MainWindow(QMainWindow):
                     bank += f' {bname}'
             self.lbl_bank.setText(bank)
             self.lbl_volume.setText(str(entry.volume))
-            self._show_render(self._cache.get(self._cache_key(sk, seqarc, entry)))
+            variant = self._current_ds_variant()
+            if variant is not None:
+                self.lbl_where.setText(f'{self.lbl_where.text()}, v{variant + 1}')
+            self._show_render(self._cache.get(self._cache_key(sk, seqarc, entry, variant)))
             if sdat is not None:
                 shown_banks = [lambda p, b=entry.bank_id: self._fill_sdat_bank(p, sdat, b)]
         elif kind == 'strm':
@@ -1622,7 +1642,7 @@ class MainWindow(QMainWindow):
             self.lbl_kind.setText(SDFD_KINDS[sound.kind][1])
             where = f'{sound.block:03d} {sdfd_block_name(sound.block)} [{sound.id}]'
             if variant is not None:
-                where += f', variant {variant + 1}'
+                where += f', v{variant + 1}'
             self.lbl_where.setText(where)
             if sound.variants:
                 banks = sound.banks(variant or 0)
@@ -1941,8 +1961,15 @@ class MainWindow(QMainWindow):
             self._resolvers[key] = BankResolver(sdat, seqarc, self._override_map())
         return self._resolvers[key]
 
-    def _cache_key(self, sk, seqarc, entry):
-        return (self._generation, sk, seqarc.arc_id, entry.index, self.settings['rate'])
+    def _cache_key(self, sk, seqarc, entry, variant=None):
+        return (self._generation, sk, seqarc.arc_id, entry.index, self.settings['rate'], variant)
+
+    def _current_ds_variant(self):
+        """Returns the variant of the current SSAR entry or SSEQ item, None for the sound itself."""
+        it = self.tree.currentItem()
+        if it is None or it.data(0, ROLE_KIND) not in ('entry', 'seq'):
+            return None
+        return it.data(0, ROLE_LAYER)
 
     def _show_render_progress(self, name):
         """Shows the render indicator with the sound name in the status bar."""
@@ -2088,7 +2115,7 @@ class MainWindow(QMainWindow):
             return
         it = self.tree.currentItem()
         kind = it.data(0, ROLE_KIND) if it is not None else None
-        key = self._cache_key(sk, seqarc, entry)
+        key = self._cache_key(sk, seqarc, entry, self._current_ds_variant())
         if kind in ('entry', 'seq'):
             if self.player.loaded_key == key and audio.is_live():
                 audio.request_seek(0)
@@ -2143,7 +2170,8 @@ class MainWindow(QMainWindow):
                 noun = 'draws' if archive.kind_label(sound) == 'req' else 'variants'
                 self.statusBar().showMessage(f'{sound.name}: {draws} {noun}, select one')
                 return
-        if archive.kind_label(sound) == 'seq' and not archive.may_use_driver():
+        # a variant of a sequence renders with its choices forced, the sequence itself plays live
+        if archive.kind_label(sound) == 'seq' and layer is None and not archive.may_use_driver():
             if self.player.loaded_key == key and audio.is_live():
                 audio.request_seek(0)
                 self.player.resume()
@@ -2296,7 +2324,7 @@ class MainWindow(QMainWindow):
                 arch = self._sdats[key[1]][1]
                 self.statusBar().showMessage(f'{res.name} {layer_label(arch, arch.sound(key[3]), layer)}: {res.duration:.2f}s')
             elif key[2] == 'sdfd' and key[4] is not None:
-                self.statusBar().showMessage(f'{res.name} variant {key[4] + 1}: {res.duration:.2f}s')
+                self.statusBar().showMessage(f'{res.name} v{key[4] + 1}: {res.duration:.2f}s')
         else:
             self.player.clear()
             self.statusBar().showMessage(f'{res.name}: {res.status} ({res.error})' if res.error else '')
@@ -2306,7 +2334,7 @@ class MainWindow(QMainWindow):
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(entry.name)
-        worker = LiveWorker(key, sdat, seqarc, entry, self.settings['rate'], self._resolver(sdat, sk, seqarc))
+        worker = LiveWorker(key, sdat, seqarc, entry, self.settings['rate'], self._resolver(sdat, sk, seqarc), variant=key[-1])
         worker.meta.connect(self._music_meta)
         worker.failed.connect(self._preview_failed)
         self._preview_worker = worker
@@ -2323,7 +2351,7 @@ class MainWindow(QMainWindow):
         self._cache.move_to_end(key)
         self._evict_cache()
         _sd, sk, cur_arc, cur_entry = self._current_playable()
-        if cur_entry is not None and self._cache_key(sk, cur_arc, cur_entry) == key:
+        if cur_entry is not None and self._cache_key(sk, cur_arc, cur_entry, self._current_ds_variant()) == key:
             self._show_render(res)
             if res.status in ('ok', 'loop'):
                 self.statusBar().showMessage(f'{res.name}: {res.duration:.2f}s')

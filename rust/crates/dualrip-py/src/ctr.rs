@@ -242,46 +242,16 @@ impl CtrArchive {
             .collect()
     }
 
-    /// Returns (request id, program, key, bank number or None, draw total, draws) of a request, each draw its [(wave sound index or None, wave name, weight)].
-    #[allow(clippy::type_complexity)]
-    fn request_info(&self, py: Python<'_>, sound: &CtrSound) -> Option<(u16, u16, u8, Option<usize>, u32, Vec<Vec<(Option<usize>, String, u8)>>)> {
+    /// Returns (request id, program, key, bank number or None) of a request.
+    fn request_info(&self, py: Python<'_>, sound: &CtrSound) -> Option<(u16, u16, u8, Option<usize>)> {
         let reader = self.read_lock(py);
         let (request, bank) = reader.request_of(&sound.inner)?;
-        let (draws, total) = match reader.request_regions(&sound.inner) {
-            Some((number, variants)) => {
-                let wave_bank = &reader.sound_banks[number].1;
-                let total = wave_bank.program(request.program).map_or(0, |program| program.draw_total);
-                let draws = variants
-                    .iter()
-                    .map(|regions| {
-                        regions
-                            .iter()
-                            .map(|&index| {
-                                let region = &wave_bank.regions[index];
-                                let wave = reader.region_wave(number, index).map(|wave| wave.index);
-                                let name = region.wave.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
-                                (wave, name, region.weight)
-                            })
-                            .collect()
-                    })
-                    .collect();
-                (draws, total)
-            }
-            None => (Vec::new(), 0),
-        };
-        Some((request.id, request.program, request.key, bank, total, draws))
+        Some((request.id, request.program, request.key, bank))
     }
 
-    /// Returns (event id, actions, variant labels) of a Wwise event, each action (name, target id, target kind, delay in ms), each label what its variant chooses.
-    #[allow(clippy::type_complexity)]
-    fn event_info(&self, py: Python<'_>, sound: &CtrSound) -> Option<(u32, Vec<(String, u32, String, f64)>, Vec<String>)> {
-        let reader = self.read_lock(py);
-        let set = reader.wwise.as_ref()?;
-        let Some(dualrip_core::ctr::archive::WwiseItem::Event(event)) = sound.inner.wwise else { return None };
-        let actions =
-            set.project.describe(event).into_iter().map(|(name, target, kind, delay)| (name.to_string(), target, kind.to_string(), delay)).collect();
-        let labels = (0..set.project.variants(event)).map(|variant| set.project.variant_label(event, variant)).collect();
-        Some((event, actions, labels))
+    /// Returns what layer k of a sound picks: a request's draw, an event's or a sequence's variant.
+    fn layer_label(&self, py: Python<'_>, sound: &CtrSound, k: usize) -> String {
+        self.read_lock(py).layer_label(&sound.inner, k)
     }
 
     /// Returns the number of draws of a request or variants of an event, one when it has none.

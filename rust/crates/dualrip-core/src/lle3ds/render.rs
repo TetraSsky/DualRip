@@ -6,6 +6,7 @@ use super::dsp::{HleDsp, FRAME, SOURCES, STRUCTURES};
 use super::kernel::{Hooks, View};
 use super::player::{Player, SoundFile, REGION, REGION_SIZE};
 use super::CtrProgram;
+use crate::choices::{forced_at, Forced};
 use crate::lle::driver::Mem;
 use crate::period::{digest, loop_end, Passes, Repetition};
 
@@ -100,6 +101,8 @@ fn r32(mem: &mut Mem, a: u32) -> u32 {
 /// Driver state of one sound, tracked from the driver's stores.
 struct Rules {
     learned: Learned,
+    /// Values the sequence's draws return instead of random ones, by drawing command.
+    forced: Vec<Forced>,
     interpreter: u32,
     note_on: u32,
     /// Random draw of the driver, and the start and end of its frame process.
@@ -383,6 +386,9 @@ impl Rules {
         self.drew = true;
         let Some(t) = self.reading.filter(|t| self.trk.contains_key(t)) else { return value };
         let at = r32(mem, t + POS).wrapping_sub(r32(mem, t + BASE));
+        if let Some(raw) = forced_at(&self.forced, at as usize) {
+            return raw;
+        }
         self.passes.draw(t, at, value, view.now as i64)
     }
 
@@ -974,10 +980,12 @@ impl CtrLleRenderer {
         files: &[SoundFile],
         hold_seconds: f64,
         learn: bool,
+        forced: Vec<Forced>,
     ) -> Result<CtrLleRenderer, String> {
         let a = program.addresses.clone().ok_or("the sound library was not found")?;
         let mut rules = Rules {
             learned: program.learned.clone(),
+            forced,
             interpreter: a.interpreter,
             note_on: a.note_on,
             random: a.random,

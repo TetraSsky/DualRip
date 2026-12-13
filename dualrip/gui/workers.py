@@ -55,11 +55,11 @@ class _ThreadWorker(QObject):
         raise NotImplementedError
 
 def layer_label(archive, sound, layer):
-    """Returns the label of one layer of a sound: its draw for a request, its channel pair for a stream."""
+    """Returns the label of one layer of a sound: d and its draw for a request, v and its variant for an event or a sequence, its channel pair for a stream."""
     if archive.kind_label(sound) == 'req':
-        return f'draw {layer + 1}'
-    if archive.kind_label(sound) == 'evt':
-        return f'variant {layer + 1}'
+        return f'd{layer + 1}'
+    if archive.kind_label(sound) in ('evt', 'seq'):
+        return f'v{layer + 1}'
     return f'c{2 * layer}-{2 * layer + 1}'
 
 
@@ -105,10 +105,11 @@ class LiveWorker(_ThreadWorker):
     meta = Signal(object, object) # request key, RenderResult without audio
     failed = Signal(object, str) # request key, error message
 
-    def __init__(self, key, sdat, seqarc, entry, rate, resolver, parent=None):
-        """Stores the request and the sound data, with a cancel flag and a checkpoint store."""
+    def __init__(self, key, sdat, seqarc, entry, rate, resolver, variant=None, parent=None):
+        """Stores the request and the sound data, with a cancel flag and a checkpoint store; a variant forces the sequence's random choices."""
         super().__init__(parent)
         self._key = key
+        self._variant = variant
         self._sdat = sdat
         self._seqarc = seqarc
         self._entry = entry
@@ -125,7 +126,7 @@ class LiveWorker(_ThreadWorker):
         self._cancel.set()
 
     def _new_renderer(self):
-        return sequence_renderer(self._sdat, self._seqarc.blob, self._entry, self._rbid, self._rate, variables=self._variables)
+        return sequence_renderer(self._sdat, self._seqarc.blob, self._entry, self._rbid, self._rate, variables=self._variables, variant=self._variant)
 
     def _reseed(self, target):
         """Return a renderer positioned at the target frame."""

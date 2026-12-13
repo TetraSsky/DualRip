@@ -5,6 +5,7 @@ use super::cprims::{CS_DECAY, CS_NONE, CS_RELEASE, CS_START, SECONDS_PER_CLOCK, 
 use super::sbnk::BankEntry;
 use super::sequencer::Player;
 use super::swar::DecodedWave;
+use crate::choices::Forced;
 use crate::period::{digest, loop_end};
 
 /// Output of a finished render.
@@ -57,7 +58,7 @@ impl LiveRenderer {
         hold_seconds: f64,
         player_prio: i32,
     ) -> LiveRenderer {
-        Self::with_variables(blob, start_offset, bank, wave_arc, entry_volume, rate, hold_seconds, player_prio, &[])
+        Self::with_variables(blob, start_offset, bank, wave_arc, entry_volume, rate, hold_seconds, player_prio, &[], &[])
     }
 
     /// Returns a renderer like new, with the variables the game writes once the sound has started.
@@ -72,6 +73,7 @@ impl LiveRenderer {
         hold_seconds: f64,
         player_prio: i32,
         variables: &[(u8, i16)],
+        forced: &[Forced],
     ) -> LiveRenderer {
         let volume = super::cprims::cnv_scale(entry_volume as u8) as i32;
         let mut ply = Player::new(blob, bank, wave_arc, rate, volume, player_prio);
@@ -79,6 +81,7 @@ impl LiveRenderer {
         for &(var, value) in variables {
             ply.variables[usize::from(var)] = i32::from(value);
         }
+        ply.passes.forced = forced.to_vec();
         ply.timer();
         LiveRenderer {
             ply,
@@ -588,7 +591,18 @@ mod tests {
                 }
                 for variables in sets {
                     let make = || {
-                        LiveRenderer::with_variables(blob.clone(), offset, bank.clone(), archives.clone(), volume, rate, 2.0, priority, &variables)
+                        LiveRenderer::with_variables(
+                            blob.clone(),
+                            offset,
+                            bank.clone(),
+                            archives.clone(),
+                            volume,
+                            rate,
+                            2.0,
+                            priority,
+                            &variables,
+                            &[],
+                        )
                     };
                     let batch = make().render();
                     sounds += 1;

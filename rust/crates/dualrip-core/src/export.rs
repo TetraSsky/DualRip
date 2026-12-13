@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::bankmap::{empty_reason, game_program_variable, BankResolver, Target};
+use crate::choices::{choices, Forced, Format};
 use crate::convert::{convert, AudioFormat};
 use crate::ctr::archive::{self as ctr_archive, CtrArchive, RenderStats, Rendered, Sound as CtrSound, StreamMode};
 use crate::dse::archive::{Archive as DseArchive, Entry as DseEntry};
@@ -457,6 +458,8 @@ struct Job<'a> {
     priority: i32,
     rate: f64,
     variables: &'a [(u8, i16)],
+    /// Values the draws return instead of random ones.
+    forced: &'a [Forced],
 }
 
 /// Rendering of one sequence entry and what the engine recorded about it.
@@ -580,6 +583,7 @@ fn renderer_for(sdat: &Sdat, bank_id: usize, job: &Job<'_>) -> Result<SequenceRe
             2,
             2.0,
             job.variables,
+            job.forced,
         ) {
             return Ok(SequenceRenderer::Driver(Box::new(r)));
         }
@@ -600,6 +604,7 @@ fn renderer_for(sdat: &Sdat, bank_id: usize, job: &Job<'_>) -> Result<SequenceRe
         2.0,
         job.priority,
         job.variables,
+        job.forced,
     ))))
 }
 
@@ -611,9 +616,10 @@ pub fn sequence_renderer(
     bank_id: usize,
     rate: f64,
     variables: &[(u8, i16)],
+    forced: &[Forced],
 ) -> Result<SequenceRenderer, String> {
     let start_offset = entry.offset.ok_or_else(|| format!("entry {} is null", entry.index))?;
-    let job = Job { blob, start_offset, volume: entry.volume, priority: entry.priority, rate, variables };
+    let job = Job { blob, start_offset, volume: entry.volume, priority: entry.priority, rate, variables, forced };
     renderer_for(sdat, bank_id, &job)
 }
 
@@ -640,19 +646,37 @@ fn render_entry(sdat: &Sdat, bank_id: usize, job: &Job<'_>) -> Result<Rendering,
 /// Returns the refusals the engine records for an entry that the driver rendered silent.
 fn engine_refusals(sdat: &Sdat, bank_id: usize, job: &Job<'_>) -> Result<Vec<(&'static str, i32)>, String> {
     let (bank, archives) = engine_bank(sdat, bank_id)?;
-    let mut live =
-        LiveRenderer::with_variables(job.blob.to_vec(), job.start_offset, bank, archives, job.volume, job.rate, 2.0, job.priority, job.variables);
+    let mut live = LiveRenderer::with_variables(
+        job.blob.to_vec(),
+        job.start_offset,
+        bank,
+        archives,
+        job.volume,
+        job.rate,
+        2.0,
+        job.priority,
+        job.variables,
+        job.forced,
+    );
     // far past the end of any sound
     live.fast_forward_to(1 << 62);
     Ok(live.ply.refusals.clone())
 }
 
 /// Returns the stereo render of one sequence entry, with its empty reason when silent.
-pub fn render_one(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, resolver: &BankResolver, variables: &[(u8, i16)]) -> RenderResult {
+pub fn render_one(
+    sdat: &Sdat,
+    blob: &[u8],
+    entry: &SeqEntry,
+    rate: f64,
+    resolver: &BankResolver,
+    variables: &[(u8, i16)],
+    forced: &[Forced],
+) -> RenderResult {
     let Some(offset) = entry.offset else { return RenderResult::null(entry.index, &entry.name) };
     let resolved = resolver.resolve(sdat, entry.index, entry.bank_id, offset);
     let label = bank_label(entry.bank_id, resolved);
-    let job = Job { blob, start_offset: offset, volume: entry.volume, priority: entry.priority, rate, variables };
+    let job = Job { blob, start_offset: offset, volume: entry.volume, priority: entry.priority, rate, variables, forced };
     let rendering = match render_entry(sdat, resolved, &job) {
         Ok(rendering) => rendering,
         Err(message) => return RenderResult::error(entry.index, &entry.name, entry.bank_id.to_string(), message),
@@ -684,36 +708,78 @@ pub fn render_one(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, resolve
     res
 }
 
-/// Returns the renders of one entry, one per distinct sound when the game sets its program, else one render.
+/// Returns the renders of one entry: one per distinct sound when the game sets its program, times one per way its random choices play.
 pub fn render_variants(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, resolver: &BankResolver) -> Vec<RenderResult> {
-    let Some(offset) = entry.offset else { return vec![render_one(sdat, blob, entry, rate, resolver, &[])] };
+    let Some(offset) = entry.offset else { return vec![render_one(sdat, blob, entry, rate, resolver, &[], &[])] };
     let resolved = resolver.resolve(sdat, entry.index, entry.bank_id, offset);
-    let Some((var, groups)) = program_choices(sdat, blob, offset, resolved) else {
-        return vec![render_one(sdat, blob, entry, rate, resolver, &[])];
+    let picked = choices(Format::Sseq, blob, offset);
+    // each way the random choices play, with what it picks
+    let ways: Vec<(String, Vec<Forced>)> = if picked.count() > 1 {
+        (0..picked.count()).map(|k| (picked.label(k), picked.forced(k))).collect()
+    } else {
+        vec![(String::new(), Vec::new())]
     };
-    let mut found: Vec<(Vec<usize>, RenderResult)> = Vec::new();
-    for values in groups {
-        let res = render_one(sdat, blob, entry, rate, resolver, &[(var, values[0] as i16)]);
-        if res.status != "ok" && res.status != "loop" {
+    let joined = |parts: [&str; 2], sep: &str| parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(sep);
+    let Some((var, groups)) = program_choices(sdat, blob, offset, resolved) else {
+        if ways.len() == 1 {
+            return vec![render_one(sdat, blob, entry, rate, resolver, &[], &[])];
+        }
+        // ways that sound the same make one file, numbered by its first way like the variant it is listed as
+        let mut found: Vec<(Vec<usize>, RenderResult)> = Vec::new();
+        for (k, (_, forced)) in ways.into_iter().enumerate() {
+            let mut res = render_one(sdat, blob, entry, rate, resolver, &[], &forced);
+            match found.iter_mut().find(|(_, first)| first.audio.is_some() && first.audio == res.audio) {
+                Some((same, _)) => same.push(k),
+                None => {
+                    res.variant = format!("v{}", k + 1);
+                    found.push((vec![k], res));
+                }
+            }
+        }
+        return found
+            .into_iter()
+            .map(|(ks, mut res)| {
+                res.name = format!("{} ({}, {})", entry.name, res.variant, picked.label_of(&ks));
+                res
+            })
+            .collect();
+    };
+    let mut out = Vec::new();
+    for (label, forced) in ways {
+        let mut found: Vec<(Vec<usize>, RenderResult)> = Vec::new();
+        for values in &groups {
+            let res = render_one(sdat, blob, entry, rate, resolver, &[(var, values[0] as i16)], &forced);
+            if res.status != "ok" && res.status != "loop" {
+                continue;
+            }
+            match found.iter_mut().find(|(_, first)| first.audio == res.audio) {
+                Some((same, _)) => same.extend(values.iter().copied()),
+                None => found.push((values.clone(), res)),
+            }
+        }
+        if found.is_empty() {
+            let mut res = render_one(sdat, blob, entry, rate, resolver, &[], &forced);
+            if !label.is_empty() {
+                res.name = format!("{} ({label})", entry.name);
+            }
+            out.push(res);
             continue;
         }
-        match found.iter_mut().find(|(_, first)| first.audio == res.audio) {
-            Some((same, _)) => same.extend(values),
-            None => found.push((values, res)),
+        for (mut values, mut res) in found {
+            values.sort_unstable();
+            let program = format!("program from variable {var}: {}", spans(&values));
+            res.name = format!("{} ({})", entry.name, joined([&program, &label], ", "));
+            out.push(res);
         }
     }
-    if found.is_empty() {
-        return vec![render_one(sdat, blob, entry, rate, resolver, &[])];
+    // the renders are the entry's variants, numbered in order
+    if out.len() > 1 {
+        for (k, res) in out.iter_mut().enumerate() {
+            res.variant = format!("v{}", k + 1);
+            res.name = res.name.replacen(&format!("{} (", entry.name), &format!("{} ({}, ", entry.name, res.variant), 1);
+        }
     }
-    found
-        .into_iter()
-        .map(|(mut values, mut res)| {
-            values.sort_unstable();
-            res.name = format!("{} (program from variable {var}: {})", entry.name, spans(&values));
-            res.variant = format!("prg{}", values[0]);
-            res
-        })
-        .collect()
+    out
 }
 
 /// Returns the parsed stream of a stream slot, or the message for a slot that cannot be read.
@@ -1015,7 +1081,7 @@ pub fn rip_streams(
 fn layer_count(archive: &CtrArchive, sound: &CtrSound) -> usize {
     match sound.kind_label() {
         "strm" => archive.stream_layers(sound).unwrap_or(1),
-        "req" | "evt" => archive.request_variants(sound),
+        "req" | "evt" | "seq" => archive.request_variants(sound),
         _ => 1,
     }
 }
@@ -1023,8 +1089,8 @@ fn layer_count(archive: &CtrArchive, sound: &CtrSound) -> usize {
 /// Returns the number of files a sound produces in the chosen stream mode.
 fn stream_files(archive: &CtrArchive, sound: &CtrSound, layers: Option<&HashMap<usize, BTreeSet<usize>>>, mode: StreamMode) -> usize {
     let n = layer_count(archive, sound);
-    if matches!(sound.kind_label(), "req" | "evt") {
-        // a request writes one file per draw and an event one per variant, whatever the stream mode
+    if matches!(sound.kind_label(), "req" | "evt" | "seq") {
+        // a request writes one file per draw, an event or a sequence one per variant, whatever the stream mode
         return match layers.and_then(|wanted| wanted.get(&sound.index)) {
             Some(wanted) if !wanted.is_empty() => wanted.len(),
             _ => n,
@@ -1084,7 +1150,31 @@ pub fn rip_ctr_folder(
         let volume = sound.volume.map(i32::from);
         let (res, pcm) = render_ctr_one(archive, sound, rate, false, None);
         let mut files = 0usize;
-        if all_groups && res.status == "error" && res.error.contains(" one of: ") {
+        let choices = if kind == "seq" { layer_count(archive, sound) } else { 1 };
+        if choices > 1 && res.status != "error" {
+            // each variant of the sequence's random choices is its own file whatever the random render gave, variants that sound the same make one
+            let picked = archive.sequence_choices(sound);
+            let mut found: Vec<(Vec<usize>, RenderResult, Option<Pcm>)> = Vec::new();
+            for k in wanted_layers(choices, layers, sound.index) {
+                let (variant_res, variant_pcm) = render_ctr_one(archive, sound, rate, false, Some(k));
+                let samples = variant_pcm.as_ref().map(Pcm::interleaved);
+                match found.iter_mut().find(|(_, _, pcm)| samples.is_some() && pcm.as_ref().map(Pcm::interleaved) == samples) {
+                    Some((same, _, _)) => same.push(k),
+                    None => found.push((vec![k], variant_res, variant_pcm)),
+                }
+            }
+            for (ks, variant_res, variant_pcm) in found {
+                let first = ks[0];
+                if let Some(variant_pcm) = variant_pcm.filter(|_| variant_res.status == "ok" || variant_res.status == "loop") {
+                    batch.write(&format!("{}_v{}.wav", sanitize(&sound.name), first + 1), &ctr_archive::encode(&variant_pcm))?;
+                }
+                let name = format!("{} (v{}, {})", sound.name, first + 1, picked.label_of(&ks));
+                batch.row(manifest_row(&variant_res, &name, kind, &bank, volume), variant_res.status);
+                files += 1;
+                written += 1;
+                batch.report(written, total_files, &variant_res);
+            }
+        } else if all_groups && res.status == "error" && res.error.contains(" one of: ") {
             // one file per group variant of the bank
             let labels: Vec<String> =
                 res.error.split_once(" one of: ").map(|(_, rest)| rest.split(", ").map(String::from).collect()).unwrap_or_default();
@@ -1106,14 +1196,16 @@ pub fn rip_ctr_folder(
         } else if let (Some(pcm), true) = (pcm, res.status == "ok" || res.status == "loop") {
             let total_layers = layer_count(archive, sound);
             if matches!(kind, "req" | "evt") && total_layers > 1 {
-                // each draw of the request is its own file
+                // each draw of a request and each variant of an event is its own file
                 for k in wanted_layers(total_layers, layers, sound.index) {
                     let (variant_res, variant_pcm) = render_ctr_one(archive, sound, rate, false, Some(k));
+                    // a variant of an event is v, a draw of a request is d
+                    let tag = format!("{}{}", if kind == "evt" { "v" } else { "d" }, k + 1);
                     if let Some(variant_pcm) = variant_pcm.filter(|_| variant_res.status == "ok" || variant_res.status == "loop") {
-                        batch.write(&format!("{}_{}.wav", sanitize(&sound.name), k + 1), &ctr_archive::encode(&variant_pcm))?;
+                        batch.write(&format!("{}_{tag}.wav", sanitize(&sound.name)), &ctr_archive::encode(&variant_pcm))?;
                     }
-                    let word = if kind == "evt" { "variant" } else { "draw" };
-                    let name = format!("{} ({word} {})", sound.name, k + 1);
+                    let label = archive.layer_label(sound, k);
+                    let name = if label.is_empty() { format!("{} ({tag})", sound.name) } else { format!("{} ({tag}, {label})", sound.name) };
                     batch.row(manifest_row(&variant_res, &name, kind, &bank, volume), variant_res.status);
                     files += 1;
                     written += 1;
@@ -1300,12 +1392,17 @@ pub fn rip_sdfd_folder(
         let mut last = None;
         for k in wanted {
             let (res, pcm) = render_sdfd_one(archive, sound, k, rate, false);
-            let file = if count > 1 { format!("{}_{}", sanitize(&sound.name()), k + 1) } else { sanitize(&sound.name()) };
+            let file = if count > 1 { format!("{}_v{}", sanitize(&sound.name()), k + 1) } else { sanitize(&sound.name()) };
             if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
                 batch.write(&format!("{file}.wav"), &wav::encode(&pcm.interleaved(), 2, pcm.rate, wav_loops(pcm.loop_marks)))?;
             }
             let label = sound.variant_label(k);
-            let name = if label.is_empty() { sound.name() } else { format!("{} ({label})", sound.name()) };
+            let name = match (count > 1, label.is_empty()) {
+                (true, true) => format!("{} (v{})", sound.name(), k + 1),
+                (true, false) => format!("{} (v{}, {label})", sound.name(), k + 1),
+                (false, true) => sound.name(),
+                (false, false) => format!("{} ({label})", sound.name()),
+            };
             batch.row(manifest_row(&res, &name, sound.kind, "", Some(sound.volume as i32)), res.status);
             last = Some(res);
         }

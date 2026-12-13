@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::choices::Forced;
 use crate::ctr::cprims::{CS_NONE, CS_RELEASE, DRIVER_HZ};
 use crate::ctr::sequencer::{BankSource, Player};
 
@@ -45,7 +46,24 @@ impl LiveRenderer {
         loop_passes: i32,
         base_vol: i32,
     ) -> LiveRenderer {
+        Self::with_forced(blob, bank, start_offset, rate, channel_prio, hold_seconds, loop_passes, base_vol, Vec::new())
+    }
+
+    /// Starts a renderer whose draws return the forced values at their drawing commands.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_forced(
+        blob: Vec<u8>,
+        bank: Arc<dyn BankSource>,
+        start_offset: usize,
+        rate: f64,
+        channel_prio: i32,
+        hold_seconds: f64,
+        loop_passes: i32,
+        base_vol: i32,
+        forced: Vec<Forced>,
+    ) -> LiveRenderer {
         let mut ply = Player::new(blob, bank, rate, channel_prio, loop_passes, base_vol);
+        ply.forced = forced;
         ply.setup(start_offset);
         ply.timer();
         LiveRenderer {
@@ -178,8 +196,9 @@ pub fn render_entry(
     hold_seconds: f64,
     loop_passes: i32,
     base_vol: i32,
+    forced: Vec<Forced>,
 ) -> Rendered {
-    let mut live = LiveRenderer::new(blob, bank, start_offset, rate, channel_prio, hold_seconds, loop_passes, base_vol);
+    let mut live = LiveRenderer::with_forced(blob, bank, start_offset, rate, channel_prio, hold_seconds, loop_passes, base_vol, forced);
     let mut interleaved: Vec<i16> = Vec::new();
     while !live.finished {
         if let Some(block) = live.step(true) {
@@ -237,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_single_note_renders_the_reference_pcm() {
-        let rendered = render_entry(note_blob(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127);
+        let rendered = render_entry(note_blob(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new());
         assert_eq!(rendered.left.len(), 16021);
         assert!(rendered.loop_marks.is_none());
         let mut bytes = Vec::with_capacity(rendered.left.len() * 4);
@@ -285,7 +304,7 @@ mod tests {
     #[test]
     fn live_blocks_concatenate_to_render_entry() {
         for blob in [note_blob(), loop_blob()] {
-            let rendered = render_entry(blob.clone(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127);
+            let rendered = render_entry(blob.clone(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new());
             let mut renderer = live(blob);
             let samples = drain(&mut renderer);
             assert_eq!(left_of(&samples), rendered.left);
@@ -296,7 +315,7 @@ mod tests {
 
     #[test]
     fn live_marks_match_render_entry() {
-        let rendered = render_entry(loop_blob(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127);
+        let rendered = render_entry(loop_blob(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new());
         let mut renderer = live(loop_blob());
         drain(&mut renderer);
         assert_eq!(renderer.loop_marks(), rendered.loop_marks);
@@ -376,7 +395,7 @@ mod tests {
                 let volume = i32::from(sound.volume.unwrap_or(127));
                 let start = sound.start_offset as usize;
                 let bank = |archive: &crate::ctr::archive::CtrArchive| Arc::new(archive.sequence_lookup(sound).expect("bank"));
-                let whole = render_entry(blob.clone(), bank(&archive), start, rate, prio, 2.0, 2, volume);
+                let whole = render_entry(blob.clone(), bank(&archive), start, rate, prio, 2.0, 2, volume, Vec::new());
                 let mut interleaved = Vec::with_capacity(2 * whole.left.len());
                 for (l, r) in whole.left.iter().zip(&whole.right) {
                     interleaved.push(*l);
