@@ -656,7 +656,7 @@ class BatchWorker(_ThreadWorker):
     batch_done = Signal(object) # list of summaries
     failed = Signal(str)
 
-    def __init__(self, sdats, jobs, out_root, rate, override_map=None, stream_mode='multiple', group_all=False, parent=None):
+    def __init__(self, sdats, jobs, out_root, rate, override_map=None, stream_mode='multiple', group_all=False, audio_format='wav', parent=None):
         """Stores the export jobs and options, with a cancel flag."""
         super().__init__(parent)
         self._sdats = sdats
@@ -666,6 +666,7 @@ class BatchWorker(_ThreadWorker):
         self._override = override_map
         self._stream_mode = stream_mode
         self._group_all = group_all
+        self._format = audio_format
         self._cancel = threading.Event()
 
     def cancel(self):
@@ -743,6 +744,7 @@ class BatchWorker(_ThreadWorker):
                         sdat,
                         ident,
                         self._out_root,
+                        format=self._format,
                         rate=self._rate,
                         only=sel,
                         layers=layers,
@@ -753,33 +755,64 @@ class BatchWorker(_ThreadWorker):
                     )
                 elif kind == 'sbin':
                     summary = rip_sbin_file(
-                        sdat, sdat.file_index(ident), self._out_root, only=sel, progress=progress, should_cancel=self._cancel.is_set
+                        sdat,
+                        sdat.file_index(ident),
+                        self._out_root,
+                        format=self._format,
+                        only=sel,
+                        progress=progress,
+                        should_cancel=self._cancel.is_set,
                     )
                 elif kind == 'sdfd':
                     summary = rip_sdfd_folder(
-                        sdat, ident, self._out_root, rate=self._rate, only=sel, variants=layers, progress=progress, should_cancel=self._cancel.is_set
+                        sdat,
+                        ident,
+                        self._out_root,
+                        format=self._format,
+                        rate=self._rate,
+                        only=sel,
+                        variants=layers,
+                        progress=progress,
+                        should_cancel=self._cancel.is_set,
                     )
                 elif kind == 'dse':
                     summary = rip_dse_folder(
-                        sdat, ident, self._out_root, rate=DSE_RATE, only=sel, progress=progress, should_cancel=self._cancel.is_set
+                        sdat,
+                        ident,
+                        self._out_root,
+                        format=self._format,
+                        rate=DSE_RATE,
+                        only=sel,
+                        progress=progress,
+                        should_cancel=self._cancel.is_set,
                     )
                 elif kind == 'seq':
                     summary = rip_sequences(
                         sdat,
                         self._seq_ids(sk, sel),
                         self._out_root,
+                        format=self._format,
                         rate=self._rate,
                         override_map=self._override,
                         progress=progress,
                         should_cancel=self._cancel.is_set,
                     )
                 elif kind == 'strm':
-                    summary = rip_streams(sdat, self._strm_ids(sk, sel), self._out_root, progress=progress, should_cancel=self._cancel.is_set)
+                    summary = rip_streams(
+                        sdat,
+                        self._strm_ids(sk,
+                        sel),
+                        self._out_root,
+                        format=self._format,
+                        progress=progress,
+                        should_cancel=self._cancel.is_set,
+                    )
                 else:
                     summary = rip_archive(
                         sdat,
                         ident,
                         self._out_root,
+                        format=self._format,
                         rate=self._rate,
                         override_map=self._override,
                         only=sel,

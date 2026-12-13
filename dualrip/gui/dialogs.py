@@ -28,8 +28,19 @@ RATE_MIN, RATE_MAX = 8000, 192000
 EXPORT_DIALOG_SIZE = (680, 460)
 LOG_MAX_LINES = 20000 # bounds the log on large batches
 
-STREAM_MODES = (('multiple', 'One file per layer (c0-1, c2-3, ...)'), ('single', 'One multichannel file'), ('both', 'Both'))
-STREAM_MODE_DEFAULT = 'multiple'
+# ways to write a multi-channel stream, the first one by default
+STREAM_MODES = {
+    'multiple': 'One file per layer (c0-1, c2-3, ...)',
+    'single': 'One multichannel file',
+    'both': 'Both',
+}
+# file formats of exported sounds, the first one by default: the looping ones keep the loop in their header
+EXPORT_FORMATS = {
+    'wav': 'WAV',
+    'lwav': 'LWAV (WAV with a looping extension)',
+    'bcwav': 'BCWAV (PCM16, looping header)',
+    'strm': 'STRM (PCM16, looping header)',
+}
 
 def _clock_text(seconds):
     """Format seconds as H:MM:SS, or M:SS below an hour."""
@@ -55,7 +66,8 @@ def load_settings():
         'boot9': s.value('boot9', '') or '',
         'group': s.value('group', '') or '',
         'group_all': s.value('group_all', False, type=bool),
-        'stream_mode': s.value('stream_mode', STREAM_MODE_DEFAULT) or STREAM_MODE_DEFAULT,
+        'stream_mode': mode if (mode := s.value('stream_mode')) in STREAM_MODES else next(iter(STREAM_MODES)),
+        'export_format': fmt if (fmt := s.value('export_format')) in EXPORT_FORMATS else next(iter(EXPORT_FORMATS)),
     }
 
 def save_settings(values):
@@ -104,6 +116,12 @@ class SettingsDialog(QDialog):
         self.cb_rate.addItems(RATES)
         self.cb_rate.setCurrentText(str(cur['rate']))
         form.addRow('Sample rate (Hz)', self.cb_rate)
+
+        self.cb_format = QComboBox()
+        for key, label in EXPORT_FORMATS.items():
+            self.cb_format.addItem(label, key)
+        self.cb_format.setCurrentIndex(max(0, self.cb_format.findData(cur['export_format'])))
+        form.addRow('Export format', self.cb_format)
 
         self.ed_map = QLineEdit(cur['bank_map'])
         self.ed_map.setPlaceholderText('4=32+33+43,30=6 (empty = automatic)')
@@ -172,6 +190,7 @@ class SettingsDialog(QDialog):
             {
                 'out_dir': self.ed_out.text().strip(),
                 'rate': rate,
+                'export_format': self.cb_format.currentData(),
                 'bank_map': self.ed_map.text().strip(),
                 'boot9': boot9,
                 'group': self.ed_group.text().strip(),
@@ -196,6 +215,7 @@ class ExportDialog(QDialog):
 
         settings = load_settings()
         self._mode = settings['stream_mode']
+        self._format = settings['export_format']
 
         lay = QVBoxLayout(self)
 
@@ -215,7 +235,7 @@ class ExportDialog(QDialog):
 
         mode_row = QHBoxLayout()
         self.cb_mode = QComboBox()
-        for value, label in STREAM_MODES:
+        for value, label in STREAM_MODES.items():
             self.cb_mode.addItem(label, value)
         idx = max(self.cb_mode.findData(self._mode), 0)
         self.cb_mode.setCurrentIndex(idx)
@@ -276,7 +296,7 @@ class ExportDialog(QDialog):
     def _job_size(self, sk, kind, ident, sel, layers=None, mode=None):
         """Returns the number of files a job writes in the given stream mode."""
         sdat = self._sdat(sk)
-        mode = mode or STREAM_MODE_DEFAULT
+        mode = mode or next(iter(STREAM_MODES))
         if kind == 'seq':
             return len(sel) if sel is not None else len(self._all_seq_ids(sk))
         if kind == 'strm':
@@ -310,7 +330,8 @@ class ExportDialog(QDialog):
     def _plan(self):
         """Writes the export plan, listing the selected sounds of each job, to the log."""
         self.log.appendPlainText('Export :')
-        self.log.appendPlainText(f'Multi-channel streams: {self._mode_label()}')
+        self.log.appendPlainText(f'Multi-channel streams: {STREAM_MODES[self._mode]}')
+        self.log.appendPlainText(f'File format: {EXPORT_FORMATS[self._format]}')
         for sk, kind, ident, sel, layers in self._jobs:
             sdat = self._sdat(sk)
             sdat_label = self._sdats[sk][0]
@@ -362,20 +383,13 @@ class ExportDialog(QDialog):
         if d:
             self.ed_out.setText(d)
 
-    def _mode_label(self):
-        """Returns the label of the selected stream mode."""
-        for value, label in STREAM_MODES:
-            if value == self._mode:
-                return label
-        return self._mode
-
     def _groups_toggled(self, checked):
         """Save the group variant option."""
         save_settings({'group_all': bool(checked)})
 
     def _mode_changed(self, *_):
         """Update the item count and the plan for the selected stream mode."""
-        self._mode = self.cb_mode.currentData() or STREAM_MODE_DEFAULT
+        self._mode = self.cb_mode.currentData()
         save_settings({'stream_mode': self._mode})
         total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in self._jobs)
         self.lbl_summary.setText(f'{total} items from {len(self._jobs)} group(s), {self._rate} Hz')
@@ -401,7 +415,14 @@ class ExportDialog(QDialog):
         self._show_time()
         self.log.appendPlainText(f'Exporting to {out}')
         self._worker = BatchWorker(
-            self._sdats, self._jobs, out, self._rate, self._override, self.cb_mode.currentData() or STREAM_MODE_DEFAULT, self.chk_groups.isChecked()
+            self._sdats,
+            self._jobs,
+            out,
+            self._rate,
+            self._override,
+            self.cb_mode.currentData(),
+            self.chk_groups.isChecked(),
+            audio_format=self._format,
         )
         self._worker.batch_progress.connect(self._on_progress)
         self._worker.archive_done.connect(self._on_archive_done)

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::bankmap::{empty_reason, game_program_variable, BankResolver, Target};
+use crate::convert::{convert, AudioFormat};
 use crate::ctr::archive::{self as ctr_archive, CtrArchive, RenderStats, Rendered, Sound as CtrSound, StreamMode};
 use crate::dse::archive::{Archive as DseArchive, Entry as DseEntry};
 use crate::dse::smdl::Event;
@@ -326,6 +327,7 @@ pub fn manifest_row(res: &RenderResult, name: &str, kind: &str, bank: &str, volu
 /// Output folder of one batch export, with its manifest rows and progress callbacks.
 pub struct Batch<'a> {
     dir: PathBuf,
+    format: AudioFormat,
     rows: Vec<Row>,
     counts: Counters,
     progress: &'a mut dyn FnMut(usize, usize, &RenderResult),
@@ -337,15 +339,17 @@ impl<'a> Batch<'a> {
     /// Creates the output folder of a batch and returns the batch writing into it.
     fn open(
         dir: PathBuf,
+        format: AudioFormat,
         progress: &'a mut dyn FnMut(usize, usize, &RenderResult),
         should_cancel: &'a mut dyn FnMut() -> bool,
     ) -> io::Result<Batch<'a>> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Batch { dir, rows: Vec::new(), counts: Counters::default(), progress, should_cancel, cancelled: false })
+        Ok(Batch { dir, format, rows: Vec::new(), counts: Counters::default(), progress, should_cancel, cancelled: false })
     }
 
-    /// Writes one file of the output folder.
+    /// Writes one file of the output folder, a sound in the batch's file format.
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let (name, bytes) = convert(name, bytes.to_vec(), self.format);
         std::fs::write(self.dir.join(name), bytes)
     }
 
@@ -885,16 +889,18 @@ pub fn render_dse_one(archive: &DseArchive, entry: &DseEntry, rate: f64, keep_au
 }
 
 /// Returns the sequences of an SDAT as the `SSEQ` folder, one WAV per playable variant.
+#[allow(clippy::too_many_arguments)]
 pub fn rip_sequences(
     sdat: &Sdat,
     seq_ids: &[usize],
     out_root: &Path,
+    format: AudioFormat,
     rate: f64,
     overrides: &[(usize, Vec<usize>)],
     progress: &mut dyn FnMut(usize, usize, &RenderResult),
     should_cancel: &mut dyn FnMut() -> bool,
 ) -> io::Result<Summary> {
-    let mut batch = Batch::open(out_root.join("SSEQ"), progress, should_cancel)?;
+    let mut batch = Batch::open(out_root.join("SSEQ"), format, progress, should_cancel)?;
     let mut note = None;
     let jobs: Vec<usize> = seq_ids.to_vec();
     run_entries(&mut batch, jobs, |batch, sid| {
@@ -935,6 +941,7 @@ pub fn rip_archive(
     sdat: &Sdat,
     arc_id: usize,
     out_root: &Path,
+    format: AudioFormat,
     rate: f64,
     overrides: &[(usize, Vec<usize>)],
     only: Option<&[usize]>,
@@ -957,7 +964,7 @@ pub fn rip_archive(
     let todo: Vec<(usize, &ArchiveEntry)> =
         archive.entries.iter().enumerate().filter(|(position, _)| only.map_or(true, |wanted| wanted.contains(position))).collect();
     let total = todo.len();
-    let mut batch = Batch::open(out_root.join(sanitize(&format!("{arc_id:03}_{name}"))), progress, should_cancel)?;
+    let mut batch = Batch::open(out_root.join(sanitize(&format!("{arc_id:03}_{name}"))), format, progress, should_cancel)?;
     run_entries(&mut batch, todo, |batch, (position, entry)| {
         let sound_name = entry.name.clone().unwrap_or_else(|| format!("SEQ_{position}"));
         let seq = SeqEntry {
@@ -981,10 +988,11 @@ pub fn rip_streams(
     sdat: &Sdat,
     stream_ids: &[usize],
     out_root: &Path,
+    format: AudioFormat,
     progress: &mut dyn FnMut(usize, usize, &RenderResult),
     should_cancel: &mut dyn FnMut() -> bool,
 ) -> io::Result<Summary> {
-    let mut batch = Batch::open(out_root.join("STRM"), progress, should_cancel)?;
+    let mut batch = Batch::open(out_root.join("STRM"), format, progress, should_cancel)?;
     let jobs: Vec<usize> = stream_ids.to_vec();
     run_entries(&mut batch, jobs, |batch, sid| {
         let name = match sdat.streams.get(sid) {
@@ -1050,6 +1058,7 @@ pub fn rip_ctr_folder(
     archive: &mut CtrArchive,
     folder: &str,
     out_root: &Path,
+    format: AudioFormat,
     rate: f64,
     only: Option<&[usize]>,
     layers: Option<&HashMap<usize, BTreeSet<usize>>>,
@@ -1067,7 +1076,7 @@ pub fn rip_ctr_folder(
     let total = members.len();
     let mut total_files: usize = members.iter().map(|sound| stream_files(archive, sound, layers, stream_mode)).sum();
     let unapplied_before = archive.unapplied.clone();
-    let mut batch = Batch::open(out_root.join(sanitize(folder)), progress, should_cancel)?;
+    let mut batch = Batch::open(out_root.join(sanitize(folder)), format, progress, should_cancel)?;
     let mut written = 0usize;
     for sound in &members {
         let kind = sound.kind_label();
@@ -1165,10 +1174,12 @@ pub fn rip_ctr_folder(
 }
 
 /// Returns one DSE folder as WAV files and a manifest, with duplicate names given the entry index.
+#[allow(clippy::too_many_arguments)]
 pub fn rip_dse_folder(
     archive: &DseArchive,
     folder: &str,
     out_root: &Path,
+    format: AudioFormat,
     rate: f64,
     only: Option<&[usize]>,
     progress: &mut dyn FnMut(usize, usize, &RenderResult),
@@ -1183,7 +1194,7 @@ pub fn rip_dse_folder(
     members.sort_by(|a, b| a.name.cmp(&b.name));
     let todo: Vec<&DseEntry> = members.into_iter().filter(|entry| only.map_or(true, |wanted| wanted.contains(&entry.index))).collect();
     let total = todo.len();
-    let mut batch = Batch::open(out_root.join(sanitize(folder)), progress, should_cancel)?;
+    let mut batch = Batch::open(out_root.join(sanitize(folder)), format, progress, should_cancel)?;
     let mut seen: HashSet<String> = HashSet::new();
     run_entries(&mut batch, todo, |batch, entry| {
         let (res, pcm) = render_dse_one(archive, entry, rate, false);
@@ -1268,6 +1279,7 @@ pub fn rip_sdfd_folder(
     archive: &SdfdArchive,
     folder: &str,
     out_root: &Path,
+    format: AudioFormat,
     rate: f64,
     only: Option<&[usize]>,
     variants: Option<&HashMap<usize, BTreeSet<usize>>>,
@@ -1277,7 +1289,7 @@ pub fn rip_sdfd_folder(
     let members = archive.folders().into_iter().find(|(key, _)| key == folder).map(|(_, members)| members).unwrap_or_default();
     let todo: Vec<usize> = members.into_iter().filter(|index| only.is_none_or(|wanted| wanted.contains(index))).collect();
     let total: usize = todo.iter().map(|&index| archive.sound(index).map_or(1, |sound| sound.variants.len().max(1))).sum();
-    let mut batch = Batch::open(out_root.join(sanitize(folder)), progress, should_cancel)?;
+    let mut batch = Batch::open(out_root.join(sanitize(folder)), format, progress, should_cancel)?;
     run_entries(&mut batch, todo, |batch, index| {
         let sound = archive.sound(index).expect("a folder lists the archive's sounds");
         let count = sound.variants.len().max(1);
@@ -1349,6 +1361,7 @@ pub fn rip_sbin_file(
     archive: &SbinArchive,
     file: usize,
     out_root: &Path,
+    format: AudioFormat,
     only: Option<&[usize]>,
     progress: &mut dyn FnMut(usize, usize, &RenderResult),
     should_cancel: &mut dyn FnMut() -> bool,
@@ -1356,7 +1369,7 @@ pub fn rip_sbin_file(
     let bank = archive.files.get(file).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file index out of range"))?;
     let todo: Vec<usize> = (0..bank.entries.len()).filter(|index| only.is_none_or(|wanted| wanted.contains(index))).collect();
     let total = todo.len();
-    let mut batch = Batch::open(out_root.join(sanitize(&bank.name)), progress, should_cancel)?;
+    let mut batch = Batch::open(out_root.join(sanitize(&bank.name)), format, progress, should_cancel)?;
     run_entries(&mut batch, todo, |batch, entry| {
         let (res, pcm) = render_sbin_one(archive, file, entry, false);
         if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
@@ -1478,7 +1491,7 @@ mod tests {
         let mut seen: Vec<(usize, usize, usize)> = Vec::new();
         let mut progress = |done: usize, total: usize, res: &RenderResult| seen.push((done, total, res.index));
         let mut cancel = || false;
-        let mut batch = Batch::open(dir.clone(), &mut progress, &mut cancel).unwrap();
+        let mut batch = Batch::open(dir.clone(), AudioFormat::Wav, &mut progress, &mut cancel).unwrap();
         run_entries(&mut batch, vec![10, 11, 12], |batch, index| {
             let res = fake(index, "ok");
             batch.row(manifest_row(&res, &res.name, "sfx", "", None), res.status);
@@ -1504,7 +1517,7 @@ mod tests {
             asks += 1;
             asks == 2
         };
-        let mut batch = Batch::open(dir.clone(), &mut progress, &mut cancel).unwrap();
+        let mut batch = Batch::open(dir.clone(), AudioFormat::Wav, &mut progress, &mut cancel).unwrap();
         let mut rendered = Vec::new();
         run_entries(&mut batch, vec![0, 1, 2, 3], |batch, index| {
             rendered.push(index);
@@ -1535,7 +1548,7 @@ mod tests {
             on_disk_at_report.push(check_dir.join(format!("{:03}_S{}.wav", res.index, res.index)).exists());
         };
         let mut cancel = || false;
-        let mut batch = Batch::open(dir.clone(), &mut progress, &mut cancel).unwrap();
+        let mut batch = Batch::open(dir.clone(), AudioFormat::Wav, &mut progress, &mut cancel).unwrap();
         run_entries(&mut batch, vec![0, 1], |batch, index| {
             batch.write(&format!("{index:03}_S{index}.wav"), &wav::encode(&[1, -1], 2, 8000, None))?;
             Ok(fake(index, "ok"))
@@ -1552,7 +1565,7 @@ mod tests {
         let dir = scratch_dir("rows");
         let mut progress = |_: usize, _: usize, _: &RenderResult| {};
         let mut cancel = || false;
-        let mut batch = Batch::open(dir.clone(), &mut progress, &mut cancel).unwrap();
+        let mut batch = Batch::open(dir.clone(), AudioFormat::Wav, &mut progress, &mut cancel).unwrap();
         run_entries(&mut batch, vec![0, 1], |batch, index| {
             if index == 0 {
                 let res = RenderResult::null(index, "N");

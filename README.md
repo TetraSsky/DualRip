@@ -21,6 +21,7 @@
 
 - One loop iteration per sound or song, full release envelopes, native rests preserved.
 - Loop points in `manifest.csv` and embedded in the WAV as a `smpl` chunk.
+- Export format set in Settings (or `--format`): WAV, LWAV (the same file under a looping extension), BCWAV or STRM (16-bit PCM, loop in the header), so players that read looping headers can repeat and fade the loop.
 - 3DS streams decode bit-exact: BCSTM, and for games without a CSAR archive the MCA streams and the MCA sound effect waves packed in ARC containers. Sequences and wave sounds render through the same raw-export policy as NDS.
 - 3DS games built on Wwise (soundbank version 72 and AKPK packages) open as events, banks and streams; each event renders the way the engine plays it, one file per variant.
 - DS games with SDFD sound data play through the ROM's own ARM7 sound driver, located by the shape of its code: music, jingles and effects by block, with the variants the loaded level and the music branch give them.
@@ -77,6 +78,7 @@ DualRip-cli --file game.3ds --list
 | `--group NAME` | 3DS only: pick the per-group variant whose label contains `NAME` (the error lists the candidates) |
 | `--group-all` | 3DS only: for an ambiguous sound, write one file per candidate group (`NAME__GROUP.wav`) instead of failing |
 | `--stream-mode MODE` | 3DS only: `multiple` (one WAV per stereo layer, default), `single` (one WAV with every channel in order) or `both` |
+| `--format FORMAT` | `wav` (default), `lwav`, `bcwav` or `strm`: file format of the exported sounds, the last three keeping the loop where looping players read it |
 | `--layer N...` | 3DS only: export only these stereo layers (`0` = `c0-1`, `1` = `c2-3`, ...) of the selected streams |
 | `--boot9 PATH` | 3DS only: path to the console's boot ROM dump (only required for encrypted ROMs) |
 

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::collections::{BTreeSet, HashMap};
 
 use dualrip_core::bankmap::parse_bank_map;
+use dualrip_core::convert::AudioFormat;
 use dualrip_core::ctr::archive::{CtrArchive, StreamMode};
 use dualrip_core::export::{self, Counters, RenderResult, Summary};
 use dualrip_core::open::{self, OpenError};
@@ -18,7 +19,7 @@ const USAGE: &str = concat!(
     "    [--sequence N [N ...]] [--stream N [N ...]] [--folder NAME [NAME ...]]\n",
     "    [--list] [--out OUT] [--rate RATE] [--only [ONLY ...]] [--bank-map BANK_MAP]\n",
     "    [--group NAME] [--group-all] [--stream-mode {multiple,single,both}]\n",
-    "    [--layer N [N ...]] [--boot9 PATH] [--version]",
+    "    [--layer N [N ...]] [--format {wav,lwav,bcwav,strm}] [--boot9 PATH] [--version]",
 );
 
 /// The option list printed by --help, each description under its option.
@@ -59,6 +60,8 @@ options:
         3DS only: how a multi-channel stream is written - multiple (one WAV per stereo layer, default), single (one WAV with every channel in order) or both.
     --layer N [N ...]
         3DS only: export only these stereo layers (0 = c0-1, 1 = c2-3, ...) of the selected streams.
+    --format {wav,lwav,bcwav,strm}
+        file format of the exported sounds: wav (default), lwav (the same RIFF file under a looping extension), bcwav or strm (16-bit PCM with the loop in the header)
     --boot9 PATH
         3DS only: console boot ROM dump (boot9.bin), needed to open an encrypted .cia/.3ds. Decrypted ROMs open without it.
     --version
@@ -120,6 +123,7 @@ const SPECS: &[Spec] = &[
     spec("--group-all", Values::Switch, false),
     Spec { name: "--stream-mode", values: Values::Single, int: false, choices: &["multiple", "single", "both"] },
     spec("--layer", Values::Several, true),
+    Spec { name: "--format", values: Values::Single, int: false, choices: &["wav", "lwav", "bcwav", "strm"] },
     spec("--boot9", Values::Single, false),
     spec("--version", Values::Switch, false),
 ];
@@ -192,6 +196,7 @@ struct Args {
     group: String,
     group_all: bool,
     stream_mode: String,
+    format: String,
     layer: Vec<i64>,
     boot9: Option<PathBuf>,
     archive_index: Option<i64>,
@@ -213,6 +218,7 @@ impl Default for Args {
             group: String::new(),
             group_all: false,
             stream_mode: "multiple".to_string(),
+            format: "wav".to_string(),
             layer: Vec::new(),
             boot9: None,
             archive_index: None,
@@ -290,6 +296,7 @@ fn parse_args(raw: &[String]) -> Result<Args, Stop> {
             "--bank-map" => args.bank_map = values.first().cloned().unwrap_or_default(),
             "--group" => args.group = values.first().cloned().unwrap_or_default(),
             "--stream-mode" => args.stream_mode = values.first().cloned().unwrap_or_default(),
+            "--format" => args.format = values.first().cloned().unwrap_or_default(),
             "--archive-index" => args.archive_index = ints.first().copied(),
             "--rate" => args.rate = ints.first().copied().unwrap_or(CLI_RATE),
             "--only" => args.only = ints,
@@ -570,7 +577,17 @@ fn run_sdat(args: &Args, archive: Sdat, from_rom: bool) -> ExitCode {
         let name = seqarc.name.clone().unwrap_or_else(|| format!("SEQARC_{arc_id}"));
         let count = seqarc.entries.len();
         println!("=== {name}: {count} sounds");
-        let summary = match export::rip_archive(&archive, arc_id, &out, rate, &overrides, only, &mut |_, _, res| print_progress(res), &mut || false) {
+        let summary = match export::rip_archive(
+            &archive,
+            arc_id,
+            &out,
+            audio_format(args),
+            rate,
+            &overrides,
+            only,
+            &mut |_, _, res| print_progress(res),
+            &mut || false,
+        ) {
             Ok(summary) => summary,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -593,7 +610,16 @@ fn run_sdat(args: &Args, archive: Sdat, from_rom: bool) -> ExitCode {
                 Err((kind, message)) => return uncaught(kind, &message),
             }
         }
-        let summary = match export::rip_sequences(&archive, &indices, &out, rate, &overrides, &mut |_, _, res| print_progress(res), &mut || false) {
+        let summary = match export::rip_sequences(
+            &archive,
+            &indices,
+            &out,
+            audio_format(args),
+            rate,
+            &overrides,
+            &mut |_, _, res| print_progress(res),
+            &mut || false,
+        ) {
             Ok(summary) => summary,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -610,7 +636,7 @@ fn run_sdat(args: &Args, archive: Sdat, from_rom: bool) -> ExitCode {
         };
         println!("=== STRM (streams): {} sounds", ids.len());
         let indices: Vec<usize> = ids.iter().map(|&id| as_index(id)).collect();
-        let summary = match export::rip_streams(&archive, &indices, &out, &mut |_, _, res| print_progress(res), &mut || false) {
+        let summary = match export::rip_streams(&archive, &indices, &out, audio_format(args), &mut |_, _, res| print_progress(res), &mut || false) {
             Ok(summary) => summary,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -669,6 +695,7 @@ fn run_sdfd(args: &Args, path: &Path) -> ExitCode {
             &archive,
             folder,
             &out,
+            audio_format(args),
             args.rate as f64,
             only,
             None,
@@ -684,6 +711,11 @@ fn run_sdfd(args: &Args, path: &Path) -> ExitCode {
         print_counts(&summary.counts);
     }
     ExitCode::SUCCESS
+}
+
+/// Returns the file format of the exported sounds.
+fn audio_format(args: &Args) -> AudioFormat {
+    AudioFormat::parse(&args.format).unwrap_or_default()
 }
 
 /// Lists or exports the sample bank files of a ROM, looped where the game's engine loops them.
@@ -724,7 +756,8 @@ fn run_sbin(args: &Args, path: &Path) -> ExitCode {
     for name in selected {
         let Some(file) = archive.files.iter().position(|file| file.name == name) else { continue };
         println!("=== {name}: {} samples", archive.files[file].entries.len());
-        let summary = match export::rip_sbin_file(&archive, file, &out, only, &mut |_, _, res| print_progress(res), &mut || false) {
+        let summary = match export::rip_sbin_file(&archive, file, &out, audio_format(args), only, &mut |_, _, res| print_progress(res), &mut || false)
+        {
             Ok(summary) => summary,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -788,7 +821,16 @@ fn run_dse(args: &Args, path: &Path) -> ExitCode {
             continue;
         }
         println!("=== {folder_name}: {count} sounds");
-        let summary = match export::rip_dse_folder(&archive, folder_name, &out, rate, only, &mut |_, _, res| print_progress(res), &mut || false) {
+        let summary = match export::rip_dse_folder(
+            &archive,
+            folder_name,
+            &out,
+            audio_format(args),
+            rate,
+            only,
+            &mut |_, _, res| print_progress(res),
+            &mut || false,
+        ) {
             Ok(summary) => summary,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -951,6 +993,7 @@ fn work_ctr(args: &Args, archive: &mut CtrArchive) -> ExitCode {
             archive,
             &key,
             &out,
+            audio_format(args),
             rate,
             only,
             layers.as_ref(),

@@ -8,6 +8,7 @@ use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use dualrip_core::convert::AudioFormat;
 use dualrip_core::ctr::archive::StreamMode;
 use dualrip_core::export::{self, RenderResult as CoreResult, Summary};
 
@@ -246,31 +247,36 @@ fn render_sdfd_sample(py: Python<'_>, archive: &SdfdArchive, block: usize, offse
 
 /// Exports the given standalone sequences to the SSEQ folder.
 #[pyfunction]
-#[pyo3(signature = (sdat, seq_ids, out_root, rate=44100.0, override_map=None, progress=None, should_cancel=None))]
+#[pyo3(signature = (sdat, seq_ids, out_root, format="wav", rate=44100.0, override_map=None, progress=None, should_cancel=None))]
 #[allow(clippy::too_many_arguments)]
 fn rip_sequences(
     py: Python<'_>,
     sdat: &SdatFile,
     seq_ids: Vec<usize>,
     out_root: PathBuf,
+    format: &str,
     rate: f64,
     override_map: Option<Vec<(usize, Vec<usize>)>>,
     progress: Option<Py<PyAny>>,
     should_cancel: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyDict>> {
     let map = overrides(override_map);
-    run_batch(py, progress, should_cancel, |report, cancel| export::rip_sequences(&sdat.inner, &seq_ids, &out_root, rate, &map, report, cancel))
+    let format = audio_format(format)?;
+    run_batch(py, progress, should_cancel, |report, cancel| {
+        export::rip_sequences(&sdat.inner, &seq_ids, &out_root, format, rate, &map, report, cancel)
+    })
 }
 
 /// Exports one sequence archive to its own folder.
 #[pyfunction]
-#[pyo3(signature = (sdat, arc_id, out_root, rate=44100.0, override_map=None, only=None, progress=None, should_cancel=None))]
+#[pyo3(signature = (sdat, arc_id, out_root, format="wav", rate=44100.0, override_map=None, only=None, progress=None, should_cancel=None))]
 #[allow(clippy::too_many_arguments)]
 fn rip_archive(
     py: Python<'_>,
     sdat: &SdatFile,
     arc_id: usize,
     out_root: PathBuf,
+    format: &str,
     rate: f64,
     override_map: Option<Vec<(usize, Vec<usize>)>>,
     only: Option<BTreeSet<usize>>,
@@ -279,29 +285,32 @@ fn rip_archive(
 ) -> PyResult<Py<PyDict>> {
     let map = overrides(override_map);
     let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    let format = audio_format(format)?;
     run_batch(py, progress, should_cancel, |report, cancel| {
-        export::rip_archive(&sdat.inner, arc_id, &out_root, rate, &map, only.as_deref(), report, cancel)
+        export::rip_archive(&sdat.inner, arc_id, &out_root, format, rate, &map, only.as_deref(), report, cancel)
     })
 }
 
 /// Exports SDAT streams to the STRM folder.
 #[pyfunction]
-#[pyo3(signature = (sdat, stream_ids, out_root, progress=None, should_cancel=None))]
+#[pyo3(signature = (sdat, stream_ids, out_root, format="wav", progress=None, should_cancel=None))]
 fn rip_streams(
     py: Python<'_>,
     sdat: &SdatFile,
     stream_ids: Vec<usize>,
     out_root: PathBuf,
+    format: &str,
     progress: Option<Py<PyAny>>,
     should_cancel: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyDict>> {
-    run_batch(py, progress, should_cancel, |report, cancel| export::rip_streams(&sdat.inner, &stream_ids, &out_root, report, cancel))
+    let format = audio_format(format)?;
+    run_batch(py, progress, should_cancel, |report, cancel| export::rip_streams(&sdat.inner, &stream_ids, &out_root, format, report, cancel))
 }
 
 /// Exports one folder of a 3DS archive.
 #[pyfunction]
 #[pyo3(signature = (
-    archive, folder, out_root, rate=32728.0, only=None, layers=None, stream_mode="multiple", all_groups=false, progress=None, should_cancel=None
+    archive, folder, out_root, format="wav", rate=32728.0, only=None, layers=None, stream_mode="multiple", all_groups=false, progress=None, should_cancel=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn rip_ctr_folder(
@@ -309,6 +318,7 @@ fn rip_ctr_folder(
     archive: &CtrArchive,
     folder: &str,
     out_root: PathBuf,
+    format: &str,
     rate: f64,
     only: Option<BTreeSet<usize>>,
     layers: Option<HashMap<usize, BTreeSet<usize>>>,
@@ -324,45 +334,49 @@ fn rip_ctr_folder(
         other => return Err(PyValueError::new_err(format!("unknown stream mode {other:?}"))),
     };
     let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    let format = audio_format(format)?;
     let mut callbacks = Callbacks::new(progress, should_cancel);
     let summary = archive.with_render(py, |inner| {
         let shared = std::cell::RefCell::new(&mut callbacks);
         let mut report = |done: usize, total: usize, res: &CoreResult| shared.borrow_mut().report(done, total, res);
         let mut cancel = || shared.borrow_mut().cancelled();
-        export::rip_ctr_folder(inner, folder, &out_root, rate, only.as_deref(), layers.as_ref(), mode, all_groups, &mut report, &mut cancel)
+        export::rip_ctr_folder(inner, folder, &out_root, format, rate, only.as_deref(), layers.as_ref(), mode, all_groups, &mut report, &mut cancel)
     });
     callbacks.finish(py, summary)
 }
 
 /// Exports one folder of a DSE sound set.
 #[pyfunction]
-#[pyo3(signature = (archive, folder, out_root, rate=32728.0, only=None, progress=None, should_cancel=None))]
+#[pyo3(signature = (archive, folder, out_root, format="wav", rate=32728.0, only=None, progress=None, should_cancel=None))]
 #[allow(clippy::too_many_arguments)]
 fn rip_dse_folder(
     py: Python<'_>,
     archive: &DseArchive,
     folder: &str,
     out_root: PathBuf,
+    format: &str,
     rate: f64,
     only: Option<BTreeSet<usize>>,
     progress: Option<Py<PyAny>>,
     should_cancel: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyDict>> {
     let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    let format = audio_format(format)?;
     run_batch(py, progress, should_cancel, |report, cancel| {
-        export::rip_dse_folder(&archive.inner, folder, &out_root, rate, only.as_deref(), report, cancel)
+        export::rip_dse_folder(&archive.inner, folder, &out_root, format, rate, only.as_deref(), report, cancel)
     })
 }
 
 /// Exports one folder of SDFD sound data, one WAV per variant, the wanted variants of each sound only when given.
 #[pyfunction]
-#[pyo3(signature = (archive, folder, out_root, rate=44100.0, only=None, variants=None, progress=None, should_cancel=None))]
+#[pyo3(signature = (archive, folder, out_root, format="wav", rate=44100.0, only=None, variants=None, progress=None, should_cancel=None))]
 #[allow(clippy::too_many_arguments)]
 fn rip_sdfd_folder(
     py: Python<'_>,
     archive: &SdfdArchive,
     folder: &str,
     out_root: PathBuf,
+    format: &str,
     rate: f64,
     only: Option<BTreeSet<usize>>,
     variants: Option<HashMap<usize, BTreeSet<usize>>>,
@@ -370,8 +384,9 @@ fn rip_sdfd_folder(
     should_cancel: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyDict>> {
     let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    let format = audio_format(format)?;
     run_batch(py, progress, should_cancel, |report, cancel| {
-        export::rip_sdfd_folder(&archive.inner, folder, &out_root, rate, only.as_deref(), variants.as_ref(), report, cancel)
+        export::rip_sdfd_folder(&archive.inner, folder, &out_root, format, rate, only.as_deref(), variants.as_ref(), report, cancel)
     })
 }
 
@@ -385,18 +400,28 @@ fn render_sbin_one(py: Python<'_>, archive: &SbinArchive, file: usize, entry: us
 
 /// Exports the entries of one bank file, the wanted entries only when given.
 #[pyfunction]
-#[pyo3(signature = (archive, file, out_root, only=None, progress=None, should_cancel=None))]
+#[pyo3(signature = (archive, file, out_root, format="wav", only=None, progress=None, should_cancel=None))]
+#[allow(clippy::too_many_arguments)]
 fn rip_sbin_file(
     py: Python<'_>,
     archive: &SbinArchive,
     file: usize,
     out_root: PathBuf,
+    format: &str,
     only: Option<BTreeSet<usize>>,
     progress: Option<Py<PyAny>>,
     should_cancel: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyDict>> {
     let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
-    run_batch(py, progress, should_cancel, |report, cancel| export::rip_sbin_file(&archive.inner, file, &out_root, only.as_deref(), report, cancel))
+    let format = audio_format(format)?;
+    run_batch(py, progress, should_cancel, |report, cancel| {
+        export::rip_sbin_file(&archive.inner, file, &out_root, format, only.as_deref(), report, cancel)
+    })
+}
+
+/// Returns the export file format of a name, or an error naming the known ones.
+fn audio_format(name: &str) -> PyResult<AudioFormat> {
+    AudioFormat::parse(name).ok_or_else(|| PyValueError::new_err(format!("unknown export format {name:?} (wav, lwav, bcwav, strm)")))
 }
 
 /// Registers the export classes and functions on the module.

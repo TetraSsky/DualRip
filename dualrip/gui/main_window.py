@@ -1694,7 +1694,7 @@ class MainWindow(QMainWindow):
             self.lbl_where.setText(f'sound set {idx:03d}' if idx is not None else 'ungrouped')
             self.lbl_status.setText(it.text(2))
         elif kind == 'cstrmcat':
-            _prefix, _title, collection, _table, noun = CTR_LOOSE_FOLDERS[it.data(0, ROLE_ARC)]
+            _prefix, _title, collection, _table, noun, _entry = CTR_LOOSE_FOLDERS[it.data(0, ROLE_ARC)]
             self.lbl_name.setText(it.text(0))
             self.lbl_kind.setText(collection)
             self.lbl_where.setText(f'{it.text(2)} {noun}')
