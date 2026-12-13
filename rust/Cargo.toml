@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/dualrip-core", "crates/dualrip-cli", "crates/dualrip-py"]
+resolver = "2"

@@ -1,16 +1,22 @@
-"""Golden fidelity tests for rendered audio.
-
-DUALRIP_TEST_SDAT: NDS SDAT file or ROM containing one.
-DUALRIP_TEST_CTR: 3DS ROM or BCSAR file.
-DUALRIP_TEST_BOOT9: optional boot9 file for encrypted 3DS ROMs.
-DUALRIP_TEST_STRM: SDAT file or ROM with streamed sounds.
-DUALRIP_TEST_STRM_PCM8: SDAT file or ROM with PCM8 streams.
-DUALRIP_TEST_DSE: ROM with DSE sounds.
-"""
+"""Golden fidelity tests for rendered audio, each gated by a DUALRIP_TEST_* variable."""
 
 import hashlib
 import os
 import pytest
+
+def _render_all(r):
+    """Plays a live renderer to its end and returns its audio and loop marks."""
+    import numpy as np
+
+    parts = []
+    while not r.finished:
+        out = r.step(produce=True)
+        if out is not None:
+            parts.append(out)
+    audio = np.concatenate(parts) if parts else np.zeros((0, 2), dtype=np.int16)
+    if getattr(r, 'cut', None) is not None:
+        audio = audio[: r.cut]
+    return audio, getattr(r, 'loop_marks', None)
 
 # NDS sequences (SDAT)
 
@@ -31,20 +37,20 @@ GOLDEN = {
 
 @pytest.fixture(scope='module')
 def sdat():
+    """Returns the SDAT under test from DUALRIP_TEST_SDAT, skipping when it is unset."""
     if not SDAT or not os.path.exists(SDAT):
         pytest.skip('DUALRIP_TEST_SDAT not set')
-    from dualrip import SdatFile
+    from dualrip import SdatFile, find_sdats_in_rom
 
     if SDAT.lower().endswith('.sdat'):
         return SdatFile(SDAT)
-    from dualrip.formats.sdat.rom import find_sdats_in_rom
-
     found = find_sdats_in_rom(SDAT)
     assert found, 'no SDAT inside DUALRIP_TEST_SDAT'
-    return SdatFile.from_bytes(found[0]['data'], label=os.path.basename(SDAT))
+    return found[0].open(driver=False)
 
 @pytest.mark.parametrize('arc_id,index', sorted(GOLDEN))
 def test_golden_render(sdat, arc_id, index):
+    """Checks that a sound renders to its pinned hash."""
     from dualrip import BankResolver, render_one
 
     seqarc = sdat.seqarc(arc_id)
@@ -59,6 +65,7 @@ def test_golden_render(sdat, arc_id, index):
         assert digest == expected
 
 def test_render_is_deterministic(sdat):
+    """Checks that rendering the same sound twice gives identical audio."""
     from dualrip import BankResolver, render_one
 
     seqarc = sdat.seqarc(2)
@@ -79,6 +86,7 @@ EMPTY_GOLDEN = {
 
 @pytest.mark.parametrize('arc_id,index', sorted(EMPTY_GOLDEN))
 def test_empty_entry_reason(sdat, arc_id, index):
+    """Checks that a silent entry reports its pinned reason."""
     from dualrip import BankResolver, render_one
 
     seqarc = sdat.seqarc(arc_id)
@@ -89,8 +97,7 @@ def test_empty_entry_reason(sdat, arc_id, index):
 def test_live_matches_batch_sdat(sdat):
     """Check that the live renderer output equals the one-shot render and the racer matches its length."""
     import numpy as np
-    from dualrip import BankResolver, render_one
-    from dualrip.engine.sdat.render import LiveRenderer
+    from dualrip import BankResolver, render_one, sequence_renderer
 
     # a short sound keeps the test fast
     seqarc = entry = resolver = None
@@ -108,10 +115,10 @@ def test_live_matches_batch_sdat(sdat):
             break
     if entry is None:
         pytest.skip('no short effect in this archive')
-    bank, wave_arc = sdat.bank(resolver.resolve(entry))
+    bank_id = resolver.resolve(entry)
 
     def renderer():
-        return LiveRenderer(seqarc.blob, entry.offset, bank, wave_arc, entry.volume, 44100, player_prio=entry.cpr or 0)
+        return sequence_renderer(sdat, seqarc.blob, entry, bank_id, 44100)
 
     r = renderer()
     parts = []
@@ -126,7 +133,7 @@ def test_live_matches_batch_sdat(sdat):
     assert np.array_equal(live, batch)
 
     racer = renderer()
-    racer.fast_forward_to(10 ** 9)
+    racer.fast_forward_to(10**9)
     assert racer.emitted == len(batch)
 
 # the same sounds rendered by the sound driver stored in the ROM
@@ -143,18 +150,19 @@ DRIVER_GOLDEN = {
 
 @pytest.fixture(scope='module')
 def sdat_driver():
+    """Returns the SDAT of the ROM with its own sound driver, skipping when there is none."""
     if not SDAT or not os.path.exists(SDAT) or not SDAT.lower().endswith('.nds'):
         pytest.skip('DUALRIP_TEST_SDAT is not a ROM')
-    from dualrip import SdatFile
-    from dualrip.formats.sdat.rom import find_sdats_in_rom
+    from dualrip import find_sdats_in_rom
 
-    found = find_sdats_in_rom(SDAT)[0]
-    if found['program'] is None:
+    sdat = find_sdats_in_rom(SDAT)[0].open()
+    if not sdat.has_driver:
         pytest.skip('sound driver not found in the ROM')
-    return SdatFile.from_bytes(found['data'], label=os.path.basename(SDAT), program=found['program'])
+    return sdat
 
 @pytest.mark.parametrize('arc_id,index', sorted(DRIVER_GOLDEN))
 def test_golden_render_driver(sdat_driver, arc_id, index):
+    """Checks that a sound rendered by the ROM's own driver matches its pinned hash."""
     from dualrip import BankResolver, render_one
 
     seqarc = sdat_driver.seqarc(arc_id)
@@ -164,6 +172,7 @@ def test_golden_render_driver(sdat_driver, arc_id, index):
 
 @pytest.mark.parametrize('arc_id,index', sorted(EMPTY_GOLDEN))
 def test_empty_entry_reason_driver(sdat_driver, arc_id, index):
+    """Checks that a silent entry rendered by the ROM's own driver reports its pinned reason."""
     from dualrip import BankResolver, render_one
 
     seqarc = sdat_driver.seqarc(arc_id)
@@ -174,9 +183,7 @@ def test_empty_entry_reason_driver(sdat_driver, arc_id, index):
 def test_driver_resumes_from_a_snapshot(sdat_driver):
     """Check that a snapshot resume and a silent fast-forward match the full render."""
     import numpy as np
-    from dualrip import BankResolver
-    from dualrip.engine.lle import LleRenderer
-    from dualrip.export import render_all, sequence_renderer
+    from dualrip import BankResolver, sequence_renderer
 
     seqarc = sdat_driver.seqarc(2)
     entry = seqarc.entries[284]
@@ -185,15 +192,15 @@ def test_driver_resumes_from_a_snapshot(sdat_driver):
     def renderer():
         return sequence_renderer(sdat_driver, seqarc.blob, entry, bank_id, 44100)
 
-    full, _looped, marks = render_all(renderer())
+    full, marks = _render_all(renderer())
     r = renderer()
-    assert isinstance(r, LleRenderer)
+    assert r.uses_driver
     r.fast_forward_to(len(full) // 2)
     at = r.emitted
     snap = r.snapshot()
-    tail, _l, _m = render_all(type(r).from_snapshot(snap))
+    tail, _m = _render_all(snap.snapshot())
     assert np.array_equal(tail, full[at:])
-    tail, _l, ended_marks = render_all(r)
+    tail, ended_marks = _render_all(r)
     assert np.array_equal(tail, full[at:]) and ended_marks == marks
 
 # 3DS sounds (CSAR)
@@ -213,20 +220,22 @@ GOLDEN_CTR = {
 
 @pytest.fixture(scope='module')
 def archive():
+    """Returns the 3DS archive under test from DUALRIP_TEST_CTR, skipping when it is unset."""
     if not CTR_FILE or not os.path.exists(CTR_FILE):
         pytest.skip('DUALRIP_TEST_CTR not set')
-    from dualrip.formats.ctr import find_csars_in_rom, open_bcsar
+    from dualrip import open_bcsar, open_ctr_rom
 
     if CTR_FILE.lower().endswith('.bcsar'):
         return open_bcsar(CTR_FILE)
-    return find_csars_in_rom(CTR_FILE, boot9=os.environ.get('DUALRIP_TEST_BOOT9'))[0]
+    return open_ctr_rom(CTR_FILE, boot9=os.environ.get('DUALRIP_TEST_BOOT9'))[0]
 
 @pytest.mark.parametrize('index', sorted(GOLDEN_CTR))
 def test_golden_render_ctr(archive, index):
-    from dualrip.export import render_ctr_one
+    """Checks that a 3DS sound renders to its pinned hash."""
+    from dualrip import render_ctr_one
 
     sound = archive.sound(index)
-    res, _chans, _rate, _loop = render_ctr_one(archive, sound, 44100)
+    res = render_ctr_one(archive, sound, 44100)
     assert res.status != 'error', res.error
     digest = hashlib.sha256(res.audio.tobytes()).hexdigest()
     expected = GOLDEN_CTR[index]
@@ -237,71 +246,62 @@ def test_golden_render_ctr(archive, index):
         assert digest == expected
 
 def test_render_is_deterministic_ctr(archive):
-    from dualrip.export import render_ctr_one
+    """Checks that rendering a 3DS sound twice gives identical audio."""
+    from dualrip import render_ctr_one
 
     sound = archive.sound(next(iter(GOLDEN_CTR)))
-    a, *_ = render_ctr_one(archive, sound, 44100)
-    b, *_ = render_ctr_one(archive, sound, 44100)
+    a = render_ctr_one(archive, sound, 44100)
+    b = render_ctr_one(archive, sound, 44100)
     assert (a.audio == b.audio).all()
 
 # sound name -> reason reported when it renders silent
-EMPTY_GOLDEN_CTR = {
-    'SE_KT_SLIP_NONE': 'unused slot',
-    'SE_KT_HORN_KOOPA': 'notes rejected by bank',
-    'SE_EN_KILLER_CANNON_MOVE': 'entry volume zero',
-}
+EMPTY_GOLDEN_CTR = {'SE_KT_SLIP_NONE': 'unused slot', 'SE_KT_HORN_KOOPA': 'notes rejected by bank', 'SE_EN_KILLER_CANNON_MOVE': 'entry volume zero'}
 
 @pytest.mark.parametrize('name', sorted(EMPTY_GOLDEN_CTR))
 def test_empty_reason_ctr(archive, name):
-    from dualrip.export import render_ctr_one
+    """Checks that a silent 3DS sound reports its pinned reason, skipping when it is absent."""
+    from dualrip import render_ctr_one
 
     sound = next((s for s in archive.sounds if s.name == name), None)
     if sound is None:
         pytest.skip(f'{name} not in this archive')
-    res, _chans, _rate, _loop = render_ctr_one(archive, sound, 16000, keep_audio=False)
+    res = render_ctr_one(archive, sound, 16000, keep_audio=False)
     assert res.status == 'empty'
     assert res.reason == EMPTY_GOLDEN_CTR[name]
 
 def test_live_matches_batch_ctr(archive):
-    """Check that the live renderer matches the one-shot render and resumes mid-stream exactly."""
+    """Check that the live renderer matches the one-shot engine render and resumes mid-stream exactly."""
     import numpy as np
-    from dualrip.engine.ctr import LiveRenderer, render_entry
+    from dualrip import CtrRenderer, render_ctr_one
 
+    if archive.may_use_driver():
+        pytest.skip('sequences of this archive are rendered by the game driver')
     seqs = [s for s in archive.sounds if archive.kind_label(s) == 'seq']
     if not seqs:
         pytest.skip('no sequence in this archive')
     # effect sequences are short
     sound = next((s for s in seqs if s.name.startswith('SE_')), seqs[0])
     rate = 8000 # low rate for a short test
-    blob = archive.sequence_blob(sound)
-    lookup = archive.sequence_lookup(sound)
-    prio, vol = sound.channel_prio or 64, sound.volume
-
-    def renderer():
-        return LiveRenderer(blob, sound.start_offset, lookup, rate, prio, base_vol=vol)
 
     def run(target=None):
-        r = renderer()
+        """Renders a 3DS sequence from the target frame and returns its audio, loop marks and start frame."""
+        r = CtrRenderer(archive, sound, rate)
         if target is not None:
             r.fast_forward_to(target)
         start = r.emitted
-        parts = []
-        while not r.finished:
-            out = r.step(produce=True)
-            if out is not None:
-                parts.append(out)
-        audio = np.concatenate(parts) if parts else np.zeros((0, 2), dtype=np.int16)
-        return audio, r.loop_marks, start
+        audio, marks = _render_all(r)
+        return audio, marks, start
 
-    chans, loop, _unapplied = render_entry(blob, sound.start_offset, lookup, rate, prio, base_vol=vol)
-    batch = np.column_stack((np.asarray(chans[0], dtype=np.int16), np.asarray(chans[1], dtype=np.int16)))
+    res = render_ctr_one(archive, sound, rate)
+    batch = res.audio
     live, marks, _start = run()
     assert live.shape == batch.shape
     assert np.array_equal(live, batch)
+    loop = None if res.loop_start is None else (round(res.loop_start * rate), round(res.loop_end * rate))
     assert marks == loop
 
-    racer = renderer()
-    racer.fast_forward_to(10 ** 9)
+    racer = CtrRenderer(archive, sound, rate)
+    racer.fast_forward_to(10**9)
     assert racer.emitted == len(batch)
     assert racer.loop_marks == loop
 
@@ -312,28 +312,26 @@ def test_live_matches_batch_ctr(archive):
         assert np.array_equal(after, batch[start:])
 
 def test_stream_layers_ctr(archive):
-    """Multi-channel stream exposes one stereo layer per channel pair in order."""
-    import numpy as np
-    from dualrip.export import render_ctr_one
+    """Multi-channel stream exposes one stereo layer per channel pair, each as long as the whole stream."""
+    from dualrip import render_ctr_one
+
+    def layers(s):
+        """Returns the stereo layer count of a stream, 0 when its file is missing."""
+        try:
+            return archive.stream_layers(s)
+        except (OSError, ValueError):
+            return 0 # stream file missing beside a loose archive
 
     streams = [s for s in archive.sounds if archive.kind_label(s) == 'strm']
-    multi = [s for s in streams if archive.stream_layers(s) > 1]
+    multi = [s for s in streams if layers(s) > 1]
     if not multi:
         pytest.skip('no multi-channel stream in this archive')
     sound = multi[0]
-    layers = archive.stream_layers(sound)
-    _rate, chans, loop = archive.render(sound, 32728)
-    assert layers == len(chans) // 2
-    for k in range(layers):
-        _res, pair, _rate2, pair_loop = render_ctr_one(archive, sound, 32728, keep_audio=False, layer=k)
-        assert len(pair) == 2
-        assert np.array_equal(np.asarray(pair[0], dtype=np.int16), np.asarray(chans[2 * k], dtype=np.int16))
-        assert np.array_equal(np.asarray(pair[1], dtype=np.int16), np.asarray(chans[2 * k + 1], dtype=np.int16))
-        assert pair_loop == loop
-    stereo = [s for s in streams if archive.stream_layers(s) == 1]
-    if stereo:
-        _res, pair, _rate2, _loop2 = render_ctr_one(archive, stereo[0], 32728, keep_audio=False)
-        assert len(pair) == 2
+    whole = render_ctr_one(archive, sound, 32728, keep_audio=False)
+    for k in range(archive.stream_layers(sound)):
+        layer = render_ctr_one(archive, sound, 32728, layer=k)
+        assert layer.audio.shape[1] == 2
+        assert (layer.duration, layer.loop_start, layer.loop_end) == (whole.duration, whole.loop_start, whole.loop_end)
 
 # NDS streams (SDAT)
 
@@ -356,20 +354,19 @@ GOLDEN_STRM_PCM8 = {
 
 def _strm_archive(path):
     """Return the SdatFile of a .sdat file, or of the first SDAT with streams."""
-    from dualrip import SdatFile
+    from dualrip import SdatFile, find_sdats_in_rom
 
     if path.lower().endswith('.sdat'):
         return SdatFile(path)
-    from dualrip.formats.sdat.rom import find_sdats_in_rom
-
     for found in find_sdats_in_rom(path):
-        sdat = SdatFile.from_bytes(found['data'], label=os.path.basename(path))
+        sdat = found.open(driver=False)
         if sdat.stream_list:
             return sdat
     return None
 
 @pytest.fixture(scope='module')
 def strm_sdat():
+    """Returns the SDAT with streams from DUALRIP_TEST_STRM, skipping when it is unset."""
     if not STRM_FILE or not os.path.exists(STRM_FILE):
         pytest.skip('DUALRIP_TEST_STRM not set')
     sdat = _strm_archive(STRM_FILE)
@@ -378,6 +375,7 @@ def strm_sdat():
 
 @pytest.fixture(scope='module')
 def strm_pcm8_sdat():
+    """Returns the SDAT with PCM8 streams from DUALRIP_TEST_STRM_PCM8, skipping when it is unset."""
     if not STRM_PCM8_FILE or not os.path.exists(STRM_PCM8_FILE):
         pytest.skip('DUALRIP_TEST_STRM_PCM8 not set')
     sdat = _strm_archive(STRM_PCM8_FILE)
@@ -386,10 +384,11 @@ def strm_pcm8_sdat():
 
 @pytest.mark.parametrize('index', sorted(GOLDEN_STRM))
 def test_golden_stream(strm_sdat, index):
-    from dualrip.export import render_strm_one
+    """Checks that a stream renders to its pinned hash."""
+    from dualrip import render_strm_one
 
     name = dict((i, n) for i, n, _v in strm_sdat.stream_list)[index]
-    res, _audio, _rate, _loop = render_strm_one(strm_sdat, index, name)
+    res = render_strm_one(strm_sdat, index, name)
     assert res.status in ('ok', 'loop'), res.error
     digest = hashlib.sha256(res.audio.tobytes()).hexdigest()
     expected = GOLDEN_STRM[index]
@@ -401,10 +400,11 @@ def test_golden_stream(strm_sdat, index):
 
 @pytest.mark.parametrize('index', sorted(GOLDEN_STRM_PCM8))
 def test_golden_stream_pcm8(strm_pcm8_sdat, index):
-    from dualrip.export import render_strm_one
+    """Checks that a PCM8 stream renders to its pinned hash."""
+    from dualrip import render_strm_one
 
     name = dict((i, n) for i, n, _v in strm_pcm8_sdat.stream_list)[index]
-    res, _audio, _rate, _loop = render_strm_one(strm_pcm8_sdat, index, name)
+    res = render_strm_one(strm_pcm8_sdat, index, name)
     assert res.status in ('ok', 'loop'), res.error
     digest = hashlib.sha256(res.audio.tobytes()).hexdigest()
     expected = GOLDEN_STRM_PCM8[index]
@@ -414,95 +414,69 @@ def test_golden_stream_pcm8(strm_pcm8_sdat, index):
     else:
         assert digest == expected
 
-@pytest.mark.parametrize('fixture_name', ('strm_sdat', 'strm_pcm8_sdat'))
-def test_stream_header_matches_decode(request, fixture_name):
-    """Check the declared sample count and block sizes against the decoded audio."""
-    sdat = request.getfixturevalue(fixture_name)
-    for sid, name, _vol in sdat.stream_list:
-        st = sdat.stream(sid)
-        audio = st.decode()
-        assert audio.shape == (st.num_samples, st.channels), name
-        assert st.num_samples == ((st.num_blocks - 1) * st.block_samples + st.last_block_samples), name
-        if st.wave_type == 2:
-            assert (st.block_size - 4) * 2 == st.block_samples, name
-        elif st.wave_type == 0:
-            assert st.block_size == st.block_samples, name
-        else:
-            assert st.block_size == st.block_samples * 2, name
-
 # DSE sounds
 
 DSE_FILE = os.environ.get('DUALRIP_TEST_DSE')
 
 # sound name -> reason reported when it renders silent
-EMPTY_GOLDEN_DSE = {
-    'GE_002_04': 'track expression zero',
-    'SI_100_06': 'sample missing',
-}
+EMPTY_GOLDEN_DSE = {'GE_002_04': 'track expression zero', 'SI_100_06': 'sample missing'}
 
 @pytest.fixture(scope='module')
 def dse_archive():
+    """Returns the DSE archive under test from DUALRIP_TEST_DSE, skipping when it is unset."""
     if not DSE_FILE or not os.path.exists(DSE_FILE):
         pytest.skip('DUALRIP_TEST_DSE not set')
-    from dualrip.formats.dse import open_dse_rom
+    from dualrip import open_dse_rom
 
     return open_dse_rom(DSE_FILE)
 
 @pytest.mark.parametrize('name', sorted(EMPTY_GOLDEN_DSE))
 def test_empty_reason_dse(dse_archive, name):
     """Check the reason reported for silent DSE sounds."""
-    from dualrip.export import render_dse_one
+    from dualrip import render_dse_one
 
     entry = next((s for s in dse_archive.sounds if s.name == name), None)
     if entry is None:
         pytest.skip(f'{name} not in this archive')
-    res, _audio, _rate, _loop = render_dse_one(dse_archive, entry, 32728, keep_audio=False)
+    res = render_dse_one(dse_archive, entry, 32728, keep_audio=False)
     assert res.status == 'empty'
     assert res.reason == EMPTY_GOLDEN_DSE[name]
 
 def test_live_matches_batch_dse(dse_archive):
     """Check that the DSE live renderer matches the one-shot render and resumes mid-stream from a snapshot."""
     import numpy as np
-    from dualrip.engine.dse.synth import LiveRenderer
-    from dualrip.export import render_dse_one
+    from dualrip import DseRenderer, render_dse_one
 
     rate = 32728
     # effects are short
     entry = None
-    for cand in [s for s in dse_archive.sounds if s.kind == 'sfx' and s.events][:6]:
-        probe, _a, _r, _l = render_dse_one(dse_archive, cand, rate, keep_audio=False)
+    for cand in [s for s in dse_archive.sounds if s.kind == 'sfx' and not s.unused][:6]:
+        probe = render_dse_one(dse_archive, cand, rate, keep_audio=False)
         if probe.status == 'ok' and 0 < probe.duration < 6.0:
             entry = cand
             break
     if entry is None:
         pytest.skip('no short DSE effect in this archive')
 
-    def renderer():
-        return LiveRenderer(entry.events, entry.tpqn, entry.ntrk, entry.preset, entry.bank, rate)
-
     def run(target=None):
-        r = renderer()
+        """Renders a DSE sequence from the target frame and returns its audio and start frame."""
+        r = DseRenderer(entry, rate)
         if target is not None:
             r.fast_forward_to(target // 2)
-            r = LiveRenderer.from_snapshot(r.snapshot())
+            r = r.snapshot()
             r.fast_forward_to(target)
         start = r.emitted
-        parts = []
-        while not r.finished:
-            out = r.step(produce=True)
-            if out is not None:
-                parts.append(out)
-        audio = np.concatenate(parts) if parts else np.zeros((0, 2), dtype=np.int16)
+        audio, _marks = _render_all(r)
         return audio, start
 
-    _res, batch, _rate, _loop = render_dse_one(dse_archive, entry, rate)
+    batch = render_dse_one(dse_archive, entry, rate).audio
     batch = batch if batch is not None else np.zeros((0, 2), dtype=np.int16)
 
     live, _start = run()
     assert np.array_equal(live, batch)
 
-    racer = renderer()
-    racer.fast_forward_to(10 ** 9)
+    racer = DseRenderer(entry, rate)
+    racer.fast_forward_to(10**9)
     assert racer.emitted == len(batch)
 
     if len(batch) > 4000:

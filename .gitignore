@@ -6,3 +6,6 @@ dist/
 .pytest_cache/
 _out/
 *.egg-info/
+dualrip/_core*.pyd
+dualrip/_core*.so
+rust/target/

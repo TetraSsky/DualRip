@@ -1,0 +1,11 @@
+[package]
+name = "dualrip-cli"
+version = "3.0.0"
+edition = "2021"
+
+[[bin]]
+name = "DualRip-cli"
+path = "src/main.rs"
+
+[dependencies]
+dualrip-core = { path = "../dualrip-core" }

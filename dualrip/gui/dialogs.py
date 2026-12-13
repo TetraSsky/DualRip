@@ -20,20 +20,27 @@ from PySide6.QtWidgets import (
     QPushButton,
     QVBoxLayout,
 )
-from ..bankmap import parse_bank_map
-from .workers import BatchWorker
+from .._core import parse_bank_map
+from .workers import BatchWorker, ChannelExportWorker, layer_label, stream_layers as _stream_layers
 
 RATES = ('32728', '44100', '48000') # presets, the combo box stays editable
 RATE_MIN, RATE_MAX = 8000, 192000
 EXPORT_DIALOG_SIZE = (680, 460)
 LOG_MAX_LINES = 20000 # bounds the log on large batches
 
-STREAM_MODES = (
-    ('multiple', 'One file per layer (c0-1, c2-3, ...)'),
-    ('single', 'One multichannel file'),
-    ('both', 'Both'),
-)
-STREAM_MODE_DEFAULT = 'multiple'
+# ways to write a multi-channel stream, the first one by default
+STREAM_MODES = {
+    'multiple': 'One file per layer (c0-1, c2-3, ...)',
+    'single': 'One multichannel file',
+    'both': 'Both',
+}
+# file formats of exported sounds, the first one by default: the looping ones keep the loop in their header
+EXPORT_FORMATS = {
+    'wav': 'WAV',
+    'lwav': 'LWAV (WAV with a looping extension)',
+    'bcwav': 'BCWAV (PCM16, looping header)',
+    'strm': 'STRM (PCM16, looping header)',
+}
 
 def _clock_text(seconds):
     """Format seconds as H:MM:SS, or M:SS below an hour."""
@@ -46,6 +53,7 @@ def _duration_text(seconds):
     return f'{seconds:.1f} s' if seconds < 60 else _clock_text(seconds)
 
 def load_settings():
+    """Returns the saved settings with defaults for missing or invalid values."""
     s = QSettings('DualRip', 'DualRip')
     try:
         rate = int(s.value('rate', 44100))
@@ -58,10 +66,13 @@ def load_settings():
         'boot9': s.value('boot9', '') or '',
         'group': s.value('group', '') or '',
         'group_all': s.value('group_all', False, type=bool),
-        'stream_mode': s.value('stream_mode', STREAM_MODE_DEFAULT) or STREAM_MODE_DEFAULT,
+        'stream_mode': mode if (mode := s.value('stream_mode')) in STREAM_MODES else next(iter(STREAM_MODES)),
+        'export_format': fmt if (fmt := s.value('export_format')) in EXPORT_FORMATS else next(iter(EXPORT_FORMATS)),
+        'channels_open': s.value('channels_open', False, type=bool),
     }
 
 def save_settings(values):
+    """Stores the given values in the application settings."""
     s = QSettings('DualRip', 'DualRip')
     for k, v in values.items():
         s.setValue(k, v)
@@ -76,12 +87,15 @@ def load_recent_files():
         return []
 
 def save_recent_files(entries):
+    """Stores the recent file entries as JSON."""
     s = QSettings('DualRip', 'DualRip')
     s.setValue('recent_files', json.dumps(entries))
 
 class SettingsDialog(QDialog):
     """Dialog for application settings."""
+
     def __init__(self, parent=None):
+        """Builds the form with the current settings and the OK and Cancel buttons."""
         super().__init__(parent)
         self.setWindowTitle('Settings')
         self.setMinimumWidth(480)
@@ -104,6 +118,12 @@ class SettingsDialog(QDialog):
         self.cb_rate.setCurrentText(str(cur['rate']))
         form.addRow('Sample rate (Hz)', self.cb_rate)
 
+        self.cb_format = QComboBox()
+        for key, label in EXPORT_FORMATS.items():
+            self.cb_format.addItem(label, key)
+        self.cb_format.setCurrentIndex(max(0, self.cb_format.findData(cur['export_format'])))
+        form.addRow('Export format', self.cb_format)
+
         self.ed_map = QLineEdit(cur['bank_map'])
         self.ed_map.setPlaceholderText('4=32+33+43,30=6 (empty = automatic)')
         form.addRow('Bank map override', self.ed_map)
@@ -121,7 +141,10 @@ class SettingsDialog(QDialog):
         row9.addWidget(btn9)
         form.addRow('3DS boot ROM (boot9.bin)', row9)
 
-        hint = QLabel('Bank map replaces the automatic resolution of NULL/ dynamic bank slots. Candidates separated by "+" are tried in order, the first bank able to play all the entry\'s instruments wins.')
+        hint = QLabel(
+            'Bank map replaces the automatic resolution of NULL/dynamic bank slots. '
+            'Candidates separated by "+" are tried in order, the first bank able to play all the entry\'s instruments wins.'
+        )
         hint.setWordWrap(True)
         hint.setForegroundRole(QPalette.PlaceholderText)
 
@@ -135,16 +158,19 @@ class SettingsDialog(QDialog):
         lay.addWidget(buttons)
 
     def _browse(self):
+        """Lets the user pick the default output folder."""
         d = QFileDialog.getExistingDirectory(self, 'Default output folder', self.ed_out.text())
         if d:
             self.ed_out.setText(d)
 
     def _browse_boot9(self):
+        """Lets the user pick the boot ROM file."""
         f, _ = QFileDialog.getOpenFileName(self, '3DS boot ROM', self.ed_boot9.text(), 'Boot ROM (*.bin);;All files (*)')
         if f:
             self.ed_boot9.setText(f)
 
     def _accept(self):
+        """Validates the form, saves the settings and closes the dialog when they are valid."""
         try:
             rate = int(self.cb_rate.currentText())
             if not RATE_MIN <= rate <= RATE_MAX:
@@ -161,19 +187,23 @@ class SettingsDialog(QDialog):
         if boot9 and not os.path.isfile(boot9):
             QMessageBox.warning(self, 'Settings', 'Boot ROM file not found.')
             return
-        save_settings({
-            'out_dir': self.ed_out.text().strip(),
-            'rate': rate,
-            'bank_map': self.ed_map.text().strip(),
-            'boot9': boot9,
-            'group': self.ed_group.text().strip(),
-        })
+        save_settings(
+            {
+                'out_dir': self.ed_out.text().strip(),
+                'rate': rate,
+                'export_format': self.cb_format.currentData(),
+                'bank_map': self.ed_map.text().strip(),
+                'boot9': boot9,
+                'group': self.ed_group.text().strip(),
+            }
+        )
         self.accept()
 
 class ExportDialog(QDialog):
     """Confirmation dialog and live log for a batch export."""
 
     def __init__(self, sdats, jobs, rate, override_map, parent=None):
+        """Builds the export dialog, its option widgets and the plan log for the jobs."""
         super().__init__(parent)
         self.setWindowTitle('Export')
         self.resize(*EXPORT_DIALOG_SIZE)
@@ -186,11 +216,12 @@ class ExportDialog(QDialog):
 
         settings = load_settings()
         self._mode = settings['stream_mode']
+        self._format = settings['export_format']
+        self._group_all = bool(settings.get('group_all'))
 
         lay = QVBoxLayout(self)
 
-        total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in jobs)
-        self.lbl_summary = QLabel(f'{total} items from {len(jobs)} group(s), {rate} Hz')
+        self.lbl_summary = QLabel(self._summary())
         lay.addWidget(self.lbl_summary)
 
         row = QHBoxLayout()
@@ -203,21 +234,7 @@ class ExportDialog(QDialog):
         row.addWidget(btn_browse)
         lay.addLayout(row)
 
-        mode_row = QHBoxLayout()
-        self.cb_mode = QComboBox()
-        for value, label in STREAM_MODES:
-            self.cb_mode.addItem(label, value)
-        idx = max(self.cb_mode.findData(self._mode), 0)
-        self.cb_mode.setCurrentIndex(idx)
-        self.cb_mode.currentIndexChanged.connect(self._mode_changed)
-        mode_row.addWidget(QLabel('Multi-channel streams'))
-        mode_row.addWidget(self.cb_mode, 1)
-        lay.addLayout(mode_row)
-
-        self.chk_groups = QCheckBox('Write one file per group variant when a sound is ambiguous')
-        self.chk_groups.setChecked(bool(settings.get('group_all')))
-        self.chk_groups.toggled.connect(self._groups_toggled)
-        lay.addWidget(self.chk_groups)
+        self._add_options(lay)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -250,20 +267,46 @@ class ExportDialog(QDialog):
         btns.addWidget(self.btn_cancel)
         lay.addLayout(btns)
 
+    def _summary(self):
+        """Returns the line counting the files the export writes."""
+        total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in self._jobs)
+        return f'{total} items from {len(self._jobs)} group(s), {self._rate} Hz'
+
+    def _add_options(self, lay):
+        """Adds the stream mode and group variant options of a batch."""
+        mode_row = QHBoxLayout()
+        self.cb_mode = QComboBox()
+        for value, label in STREAM_MODES.items():
+            self.cb_mode.addItem(label, value)
+        idx = max(self.cb_mode.findData(self._mode), 0)
+        self.cb_mode.setCurrentIndex(idx)
+        self.cb_mode.currentIndexChanged.connect(self._mode_changed)
+        mode_row.addWidget(QLabel('Multi-channel streams'))
+        mode_row.addWidget(self.cb_mode, 1)
+        lay.addLayout(mode_row)
+
+        self.chk_groups = QCheckBox('Write one file per group variant when a sound is ambiguous')
+        self.chk_groups.setChecked(self._group_all)
+        self.chk_groups.toggled.connect(self._groups_toggled)
+        lay.addWidget(self.chk_groups)
+
     def _sdat(self, sk):
         """Return the SdatFile stored under key sk."""
         return self._sdats[sk][1]
 
     def _all_seq_ids(self, sk):
+        """Returns the ids of every sequence of an SDAT."""
         sdat = self._sdat(sk)
         return [sid for sid, _n, _b in sdat.sequence_list]
 
     def _all_strm_ids(self, sk):
+        """Returns the ids of every stream of an SDAT."""
         return [sid for sid, _n, _v in self._sdat(sk).stream_list]
 
     def _job_size(self, sk, kind, ident, sel, layers=None, mode=None):
+        """Returns the number of files a job writes in the given stream mode."""
         sdat = self._sdat(sk)
-        mode = mode or STREAM_MODE_DEFAULT
+        mode = mode or next(iter(STREAM_MODES))
         if kind == 'seq':
             return len(sel) if sel is not None else len(self._all_seq_ids(sk))
         if kind == 'strm':
@@ -278,7 +321,7 @@ class ExportDialog(QDialog):
                     total += 1
                     continue
                 only = (layers or {}).get(s.index)
-                n = len(only) if only else sdat.stream_layers(s)
+                n = len(only) if only else _stream_layers(sdat, s)
                 if n <= 1:
                     total += 1
                 elif mode == 'multiple':
@@ -290,17 +333,19 @@ class ExportDialog(QDialog):
             return total
         if sel is not None:
             return len(sel)
-        if kind == 'dse':
+        if kind in ('dse', 'sdfd', 'sbin'):
             return len(sdat.folders[ident])
         return len(sdat.seqarc(ident).entries)
 
     def _plan(self):
+        """Writes the export plan, listing the selected sounds of each job, to the log."""
         self.log.appendPlainText('Export :')
-        self.log.appendPlainText(f'Multi-channel streams: {self._mode_label()}')
+        self.log.appendPlainText(f'Multi-channel streams: {STREAM_MODES[self._mode]}')
+        self.log.appendPlainText(f'File format: {EXPORT_FORMATS[self._format]}')
         for sk, kind, ident, sel, layers in self._jobs:
             sdat = self._sdat(sk)
             sdat_label = self._sdats[sk][0]
-            if kind == 'carc' or kind == 'dse':
+            if kind in ('carc', 'dse', 'sdfd', 'sbin'):
                 members = sdat.folders[ident]
                 if sel is None:
                     self.log.appendPlainText(f'[{sdat_label}] {ident} - all {len(members)} sounds')
@@ -310,7 +355,7 @@ class ExportDialog(QDialog):
                         if s.index in sel:
                             only = (layers or {}).get(s.index)
                             if only:
-                                pairs = ', '.join(f'c{2 * k}-{2 * k + 1}' for k in sorted(only))
+                                pairs = ', '.join(layer_label(sdat, s, k) for k in sorted(only))
                                 self.log.appendPlainText(f'[{s.index:4d}] {s.name} ({pairs})')
                             else:
                                 self.log.appendPlainText(f'[{s.index:4d}] {s.name}')
@@ -343,15 +388,10 @@ class ExportDialog(QDialog):
         self.log.appendPlainText('')
 
     def _browse(self):
+        """Lets the user pick the output folder."""
         d = QFileDialog.getExistingDirectory(self, 'Output folder', self.ed_out.text())
         if d:
             self.ed_out.setText(d)
-
-    def _mode_label(self):
-        for value, label in STREAM_MODES:
-            if value == self._mode:
-                return label
-        return self._mode
 
     def _groups_toggled(self, checked):
         """Save the group variant option."""
@@ -359,14 +399,14 @@ class ExportDialog(QDialog):
 
     def _mode_changed(self, *_):
         """Update the item count and the plan for the selected stream mode."""
-        self._mode = self.cb_mode.currentData() or STREAM_MODE_DEFAULT
+        self._mode = self.cb_mode.currentData()
         save_settings({'stream_mode': self._mode})
-        total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in self._jobs)
-        self.lbl_summary.setText(f'{total} items from {len(self._jobs)} group(s), {self._rate} Hz')
+        self.lbl_summary.setText(self._summary())
         self.log.clear()
         self._plan()
 
     def _start(self):
+        """Validates the output folder and starts the batch worker."""
         out = self.ed_out.text().strip()
         if not out:
             QMessageBox.warning(self, 'Export', 'Choose an output folder.')
@@ -375,7 +415,7 @@ class ExportDialog(QDialog):
         self._cancelled = False
         self.btn_export.setEnabled(False)
         self.ed_out.setEnabled(False)
-        self.cb_mode.setEnabled(False)
+        self._lock_options()
         self.progress.setVisible(True)
         self.progress.setMaximum(0)
         self.progress.setValue(0)
@@ -383,14 +423,34 @@ class ExportDialog(QDialog):
         self._tick.start()
         self._show_time()
         self.log.appendPlainText(f'Exporting to {out}')
-        self._worker = BatchWorker(self._sdats, self._jobs, out, self._rate, self._override, self.cb_mode.currentData() or STREAM_MODE_DEFAULT, self.chk_groups.isChecked())
+        self._worker = self._new_worker(out)
         self._worker.batch_progress.connect(self._on_progress)
-        self._worker.archive_done.connect(self._on_archive_done)
         self._worker.batch_done.connect(self._on_done)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
 
+    def _lock_options(self):
+        """Freezes the options while the export runs."""
+        self.cb_mode.setEnabled(False)
+        self.chk_groups.setEnabled(False)
+
+    def _new_worker(self, out):
+        """Returns the worker writing the batch to the output folder."""
+        worker = BatchWorker(
+            self._sdats,
+            self._jobs,
+            out,
+            self._rate,
+            self._override,
+            self.cb_mode.currentData(),
+            self.chk_groups.isChecked(),
+            audio_format=self._format,
+        )
+        worker.archive_done.connect(self._on_archive_done)
+        return worker
+
     def _on_progress(self, done, total, res):
+        """Logs one finished item and updates the progress bar."""
         self.progress.setMaximum(total)
         self.progress.setValue(done)
         self._show_time()
@@ -399,7 +459,7 @@ class ExportDialog(QDialog):
         if res.status in ('ok', 'loop'):
             extra = f'{res.duration:7.2f}s'
             if res.loop_start is not None:
-                extra += f'loop {res.loop_start:.3f}-{res.loop_end:.3f}s'
+                extra += f' loop {res.loop_start:.3f}-{res.loop_end:.3f}s'
             line = f'[{res.index:3d}] {res.name:44s} {res.status:5s} {extra}'
         elif res.status == 'error':
             line = f'[{res.index:3d}] {res.name:44s} ERROR {res.error}'
@@ -408,9 +468,16 @@ class ExportDialog(QDialog):
         self.log.appendPlainText(line)
 
     def _on_archive_done(self, summary):
+        """Logs the summary line of a finished archive."""
         if summary.get('note'):
             self.log.appendPlainText(f"note: {summary['note']}")
-        self.log.appendPlainText(f"== {summary['arc_name']}: " f"{summary['ok'] + summary['loop']} WAV written " f"({summary['loop']} looping), {summary['empty']} empty" + (f", {summary['error']} errors" if summary['error'] else '') + (' - CANCELLED' if summary['cancelled'] else ''))
+        self.log.appendPlainText(
+            f"== {summary['arc_name']}: "
+            f"{summary['ok'] + summary['loop']} WAV written "
+            f"({summary['loop']} looping), {summary['empty']} empty"
+            + (f", {summary['error']} errors" if summary['error'] else '')
+            + (' - CANCELLED' if summary['cancelled'] else '')
+        )
         self.log.appendPlainText('')
 
     def _show_time(self):
@@ -426,12 +493,14 @@ class ExportDialog(QDialog):
             self.lbl_time.setText(text)
 
     def _finish_worker(self):
+        """Stops the timer and waits for the worker thread to end."""
         self._tick.stop()
         worker, self._worker = self._worker, None
         if worker is not None:
             worker.wait()
 
     def _on_done(self, _summaries):
+        """Logs the final state of the batch and turns the cancel button into Close."""
         self._finish_worker()
         elapsed = self._clock.elapsed() / 1000.0
         if self._cancelled:
@@ -447,12 +516,14 @@ class ExportDialog(QDialog):
         self.btn_cancel.setText('Close')
 
     def _on_failed(self, msg):
+        """Logs the failure message and turns the cancel button into Close."""
         self._finish_worker()
         self.log.appendPlainText(f'FAILED: {msg}')
         self.lbl_time.setText(f'failed after {_clock_text(self._clock.elapsed() / 1000.0)}')
         self.btn_cancel.setText('Close')
 
     def _cancel_or_close(self):
+        """Cancels a running batch, or closes the dialog when none runs."""
         if self._worker is not None:
             self._cancelled = True
             self._worker.cancel()
@@ -461,7 +532,46 @@ class ExportDialog(QDialog):
             self.reject()
 
     def closeEvent(self, event):
+        """Cancels a running batch before the dialog closes."""
         if self._worker is not None:
             self._cancelled = True
             self._worker.cancel()
         event.accept()
+
+
+class ChannelExportDialog(ExportDialog):
+    """Export dialog writing one file per channel of one sound, each with only that channel in the mix."""
+
+    def __init__(self, name, rate, render, unit, parent=None):
+        """Builds the dialog for a sound's name, its render rate, a function rendering it whole with a channel view and the unit."""
+        self._name = name
+        self._render = render
+        self._unit = unit
+        super().__init__({}, [], rate, None, parent)
+        self.setWindowTitle('Export channels')
+
+    def _noun(self):
+        """Returns what one file holds, a voice or a track."""
+        return 'voice' if self._unit == 'voices' else 'track'
+
+    def _summary(self):
+        """Returns the line saying what the export writes."""
+        return f'{self._name}: one file per {self._noun()} heard, {self._rate} Hz'
+
+    def _add_options(self, lay):
+        """Adds no option, the channels of one sound have none."""
+
+    def _lock_options(self):
+        """Has no option to freeze."""
+
+    def _plan(self):
+        """Writes what the export does to the log."""
+        self.log.appendPlainText('Export :')
+        self.log.appendPlainText(f'{self._name} - one file per {self._noun()} heard, each with only that {self._noun()} in the mix')
+        self.log.appendPlainText(f'File format: {EXPORT_FORMATS[self._format]}')
+        self.log.appendPlainText('')
+
+    def _new_worker(self, out):
+        """Returns the worker writing the channel files to a folder named after the sound and the unit."""
+        safe = ''.join(c if c.isalnum() or c in '-_' else '_' for c in self._name)
+        return ChannelExportWorker(self._render, self._rate, self._unit, safe, os.path.join(out, f'{safe}_{self._unit}'), self._format)
