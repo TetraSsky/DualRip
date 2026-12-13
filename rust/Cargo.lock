@@ -19,6 +19,7 @@ version = "3.0.0"
 dependencies = [
  "dualrip-core",
  "pyo3",
+ "pyo3-build-config",
 ]
 
 [[package]]
