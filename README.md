@@ -33,27 +33,48 @@
 
 ## Screenshots
 
-Shown for DS. 3DS ROMs (`.cia`/`.3ds`) and `.bcsar` archives use the same picker/tree/preview/export.
+Every format shares the same browser: picker, tree, details panel, player and export dialog. The screenshots below show the features that differ.
 
-Open a `.nds` ROM: pick one or more SDATs from the selection dialog (Ctrl/Shift-click for multiple):
+A ROM can hold dozens of SDATs: pick one or more archives (Ctrl/Shift-click for multiple):
 
 ![Multi-SDAT import](docs/multi-sdat-import.png)
 
-Browse multiple SDATs side-by-side, grouped by archive:
+Open several archives at once; each keeps its own branch:
 
-![Per-SDAT layout](docs/per-sdat-preview.png)
+![Archive layout](docs/per-sdat-preview.png)
 
-Browse the SDAT, preview sound effects with the built-in player (seek, pause, loop on the sound's own loop points):
+Browse the archives and preview any sound effect with the built-in player: seek, pause, and loop when the sound has its own loop points:
 
-![Archive preview](docs/archive-preview.png)
+![Sound effect preview](docs/archive-preview.png)
 
-Music sequences with full-length seek bar and live playback:
+Music sequences preview live with a full-length seek bar, their own loop points and the bank they resolve to:
 
 ![Music preview](docs/music-preview.png)
 
-Batch export with per-entry log, loop points and bank auto-resolution notes:
+`View > Channels` (`Ctrl+L`) opens one scope per hardware voice, with a level meter and mute/solo applied in the engine's own mix:
 
-![Export dialog](docs/export-dialog.png)
+![Channel oscilloscope](docs/channel-scopes.png)
+
+Random choices in a sequence (a voice line, an instrument, a path) are listed as variants (`v1`, `v2`...) and each one plays and exports on its own:
+
+![Sequence variants](docs/sequence-variants.png)
+
+Multi-channel 3DS streams keep their stereo layers apart (`c0-1`, `c2-3`, ...); each layer plays and exports on its own:
+
+![3DS stream layers](docs/3ds-streams.png)
+
+Batch export writes a per-entry log with loop points and per-layer options. Settings picks the export format (WAV, LWAV, BCWAV, STRM), the bank map, the 3DS group variant and the boot ROM:
+
+<table>
+  <tr>
+    <td width="55%"><img src="docs/export-dialog.png" width="100%" alt="Batch export"></td>
+    <td width="45%"><img src="docs/settings.png" width="100%" alt="Settings"></td>
+  </tr>
+  <tr>
+    <td align="center"><em>Batch export: per-entry log, loop points, per-layer files</em></td>
+    <td align="center"><em>Settings: export format, bank map, 3DS group variant, boot ROM</em></td>
+  </tr>
+</table>
 
 ## Usage
 
