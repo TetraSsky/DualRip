@@ -715,6 +715,11 @@ pub fn render_one(
     let Some(offset) = entry.offset else { return RenderResult::null(entry.index, &entry.name) };
     let resolved = resolver.resolve(sdat, entry.index, entry.bank_id, offset);
     let label = bank_label(entry.bank_id, resolved);
+    if entry.volume == 0 {
+        // the entry's volume adds the floor of the volume table to every voice, whatever the sequence sets
+        let reason = empty_reason(blob, offset, 0, &[]).to_string();
+        return RenderResult { bank_label: label, sample_rate: rate as u32, reason, ..RenderResult::bare(entry.index, &entry.name, "empty") };
+    }
     let job = Job { blob, start_offset: offset, volume: entry.volume, priority: entry.priority, rate, variables, forced, view };
     let rendering = match render_entry(sdat, resolved, &job) {
         Ok(rendering) => rendering,
@@ -884,6 +889,13 @@ fn ctr_empty_reason(sound: &CtrSound, stats: &RenderStats) -> &'static str {
 
 /// Returns the render of one CSAR sound, or of one stereo layer of a multi-channel stream.
 pub fn render_ctr_one(archive: &mut CtrArchive, sound: &CtrSound, rate: f64, keep_audio: bool, layer: Option<usize>) -> (RenderResult, Option<Pcm>) {
+    if sound.volume == Some(0) && matches!(sound.kind, "sequence" | "wave") {
+        // the sound's volume adds the floor of the volume table to every voice, whatever the sequence sets
+        let res = RenderResult { bank_label: sound.kind_label().to_string(), ..RenderResult::bare(sound.index, &sound.name, "empty") };
+        // an empty render rather than none, so variants that are all silent still make one
+        let pcm = Pcm { rate: rate as u32, channels: vec![Vec::new(); 2], loop_marks: None };
+        return (RenderResult { reason: "entry volume zero".to_string(), ..res }, Some(pcm));
+    }
     let mut stats = RenderStats::default();
     let mut rendered = match archive.render(sound, rate, layer, &mut stats) {
         Ok(rendered) => rendered,

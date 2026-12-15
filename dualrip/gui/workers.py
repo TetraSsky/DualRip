@@ -287,6 +287,10 @@ class LiveWorker(_LiveWorker):
     def _racer(self, token):
         """Run the renderer without audio output to record checkpoints, length and loop marks."""
         try:
+            if self._entry.volume == 0:
+                # an entry at volume zero is silent whatever its sequence sets
+                self._emit(self.meta, self._key, render_one(self._sdat, self._seqarc, self._entry, self._rate, self._resolver))
+                return True
             r = self._new_renderer()
             self._ckpts.add(r.snapshot())
             target = RACE_STEP_FRAMES
@@ -337,9 +341,13 @@ class LiveWorker(_LiveWorker):
         token = audio.live_begin(self._rate)
 
         # length and loop marks are known before the first sample plays
-        self._racer(token)
+        # a silent entry is reported without playing
+        silent = self._racer(token)
 
         if token is None or self._cancel.is_set():
+            return
+        if silent:
+            audio.live_end(token)
             return
         self._stream(token, renderer, loops=True)
 
@@ -386,6 +394,10 @@ class CtrLiveWorker(_LiveWorker):
     def _racer(self, token):
         """Run the renderer without audio output to record checkpoints, length and loop marks."""
         try:
+            if self._sound.volume == 0:
+                # a sound at volume zero is silent whatever its sequence sets
+                self._emit(self.meta, self._key, render_ctr_one(self._archive, self._sound, self._rate, keep_audio=False))
+                return True
             r = self._new_renderer()
             self._ckpts.add(r.snapshot())
             target = RACE_STEP_FRAMES
@@ -427,9 +439,13 @@ class CtrLiveWorker(_LiveWorker):
 
         token = audio.live_begin(self._rate)
 
-        self._racer(token)
+        # a silent entry is reported without playing
+        silent = self._racer(token)
 
         if token is None or self._cancel.is_set():
+            return
+        if silent:
+            audio.live_end(token)
             return
         self._stream(token, renderer, loops=True)
 
