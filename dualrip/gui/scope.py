@@ -5,6 +5,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -32,6 +33,23 @@ PEAK_DECAY = 0.97
 # one hue per channel, cycled like the scopes of a channel video
 HUES = (200, 165, 120, 50, 28, 340, 290, 250)
 UNITS = (('voices', 'Voices'), ('tracks', 'Tracks'))
+
+
+def spans(numbers):
+    """Returns sorted numbers as text, runs of consecutive ones written as their ends."""
+    runs = []
+    for n in numbers:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ', '.join(str(a) if a == b else f'{a}-{b}' for a, b in runs)
+
+
+def mask_label(mask):
+    """Returns the text of a mask of muted tracks, as the tracks it mutes."""
+    tracks = [t for t in range(16) if mask >> t & 1]
+    return f'{"track" if len(tracks) == 1 else "tracks"} {spans(tracks)} muted'
 
 
 def channel_color(index):
@@ -210,6 +228,13 @@ class ChannelPanel(QFrame):
             head.addWidget(button)
             self.unit_buttons[key] = button
         self.unit_buttons['voices'].setChecked(True)
+        # the sets of tracks the game's code mutes, chosen to hear the sound as the game mixes it
+        self.presets = QComboBox(self)
+        self.presets.setFocusPolicy(Qt.NoFocus)
+        self.presets.setToolTip('Mute the tracks the game itself mutes on its music')
+        self.presets.activated.connect(self._preset_chosen)
+        self.presets.setVisible(False)
+        head.addWidget(self.presets)
         self.btn_unmute = QPushButton('Unmute all', self)
         self.btn_unmute.clicked.connect(self.unmute_all)
         self.btn_export = QPushButton('Export channels...', self)
@@ -245,10 +270,45 @@ class ChannelPanel(QFrame):
         self._units = list(units)
         for key, button in self.unit_buttons.items():
             button.setVisible(key in self._units and len(self._units) > 1)
+        self.set_presets([])
         if self._unit not in self._units:
             self._unit = self._units[0]
             self.unit_buttons.get(self._unit, self.unit_buttons['voices']).setChecked(True)
         self._rebuild(voices if self._unit == 'voices' else 0)
+
+    def set_presets(self, presets):
+        """Offers the masks of muted tracks given as (title, mask), hiding the choice when there are none or no tracks."""
+        self.presets.clear()
+        self.presets.addItem('Game mixes', None)
+        for title, mask in presets:
+            self.presets.addItem(title, mask)
+        self.presets.setVisible(bool(presets) and 'tracks' in self._units)
+
+    def apply_mask(self, mask):
+        """Opens the track view with the tracks of a mask muted and every other heard."""
+        if 'tracks' not in self._units:
+            return
+        if self._unit != 'tracks':
+            self._unit = 'tracks'
+            self.unit_buttons['tracks'].setChecked(True)
+            self._rebuild(0)
+        self._grow(mask.bit_length())
+        for cell in self._cells:
+            for button, on in ((cell.mute, bool(mask >> cell.index & 1)), (cell.solo, False)):
+                button.blockSignals(True)
+                button.setChecked(on)
+                button.blockSignals(False)
+        if self.is_open():
+            self._changed()
+        else:
+            self.set_open(True)
+
+    def _preset_chosen(self, index):
+        """Applies the chosen mask, the choice going back to its title so the same one can be chosen again."""
+        mask = self.presets.itemData(index)
+        self.presets.setCurrentIndex(0)
+        if mask is not None:
+            self.apply_mask(mask)
 
     def view(self):
         """Returns the unit and the muted flags of the mix, a None unit while folded."""

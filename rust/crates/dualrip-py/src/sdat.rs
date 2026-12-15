@@ -66,6 +66,17 @@ impl SdatFile {
         self.inner.program.is_some()
     }
 
+    /// Returns the mixes the game's code makes of a standalone sequence by muting tracks, each a mask of the muted tracks.
+    fn track_mixes(&self, sid: usize) -> Vec<u16> {
+        dualrip_core::trackmix::combos(dualrip_core::export::sequence_mixes(&self.inner, sid))
+    }
+
+    /// Masks of muted tracks found in the game's code, tied to a sequence or not.
+    #[getter]
+    fn track_presets(&self) -> Vec<u16> {
+        self.inner.program.as_ref().map(|program| program.mixes.presets.clone()).unwrap_or_default()
+    }
+
     #[getter]
     fn num_banks(&self) -> usize {
         self.inner.num_banks()

@@ -65,7 +65,7 @@ from . import audio
 from .fitscroll import FitScrollArea, fit_height
 from .dialogs import ChannelExportDialog, ExportDialog, SettingsDialog, load_recent_files, load_settings, save_recent_files, save_settings
 from .player import PlayerBar
-from .scope import ChannelPanel
+from .scope import ChannelPanel, mask_label
 from .workers import (
     DSE_RATE,
     CtrLiveWorker,
@@ -174,6 +174,7 @@ ROLE_INDEX = Qt.UserRole + 2
 ROLE_SDAT = Qt.UserRole + 3 # key of the owning SdatFile, set on every item
 ROLE_KFILTER = Qt.UserRole + 4
 ROLE_LAYER = Qt.UserRole + 5 # layer index, set on stream layer items
+ROLE_MIX = Qt.UserRole + 6 # mask of the tracks a mix of the game mutes, set on sequence mix items
 
 # detail panel rows as (attribute key, label), in display order
 INFO_ROWS = (
@@ -814,7 +815,7 @@ class MainWindow(QMainWindow):
             def add_ds_variants(it, kind, arc_id, index, labels):
                 """Adds one child per variant of a sequence's random choices, each playing like its sound with the choices forced."""
                 for k, text in enumerate(labels if len(labels) > 1 else []):
-                    child = QTreeWidgetItem([f'v{k + 1}', '', text])
+                    child = QTreeWidgetItem([f'v{k}', '', text])
                     child.setData(0, ROLE_KIND, kind)
                     if arc_id is not None:
                         child.setData(0, ROLE_ARC, arc_id)
@@ -871,12 +872,25 @@ class MainWindow(QMainWindow):
                 labels = sequence_variants(seqarc.blob, seqarc.entries[0]) if seqarc is not None and seqarc.entries else []
                 if len(labels) > 1:
                     bank = f'{bank}, {len(labels)} variants' if bank else f'{len(labels)} variants'
+                mixes = sdat.track_mixes(sid)
+                if mixes:
+                    count = f'{len(mixes)} {"mix" if len(mixes) == 1 else "mixes"}'
+                    bank = f'{bank}, {count}' if bank else count
                 it = QTreeWidgetItem([name, str(sid), bank])
                 it.setData(0, ROLE_KIND, 'seq')
                 it.setData(0, ROLE_INDEX, sid)
                 _set_sdat(it)
                 self._item_index[(sdat_key, ('SSEQ', sid), sid)] = it
                 add_ds_variants(it, 'seq', None, sid, labels)
+                # each mix the game makes by muting tracks plays the sequence with those tracks muted, after the whole sequence as mix 0
+                whole = [] if len(labels) > 1 or not mixes else [0]
+                for k, mask in enumerate(whole + mixes, start=1 - len(whole)):
+                    child = QTreeWidgetItem([f'm{k}', '', mask_label(mask) if mask else 'all tracks'])
+                    child.setData(0, ROLE_KIND, 'seq')
+                    child.setData(0, ROLE_INDEX, sid)
+                    child.setData(0, ROLE_MIX, mask)
+                    _set_sdat(child)
+                    it.addChild(child)
                 cat_seq.addChild(it)
             sdat_root.addChild(cat_seq)
 
@@ -1204,7 +1218,7 @@ class MainWindow(QMainWindow):
                     it.setData(0, ROLE_SDAT, sdat_key)
                     self._item_index[(sdat_key, 'sdfd', s.index)] = it
                     for k, text in enumerate(labels if len(labels) > 1 else []):
-                        child = QTreeWidgetItem([f'v{k + 1}', '', text])
+                        child = QTreeWidgetItem([f'v{k}', '', text])
                         child.setData(0, ROLE_KIND, 'sfvar')
                         child.setData(0, ROLE_ARC, key)
                         child.setData(0, ROLE_INDEX, s.index)
@@ -1507,8 +1521,12 @@ class MainWindow(QMainWindow):
             return
         sdat = self._sdat_for(it)
         kind = it.data(0, ROLE_KIND)
-        self.player.setVisible(kind in ('entry', 'seq', 'centry', 'cstrmlayer', 'dseq', 'strm', 'sfsnd', 'sfvar', 'sfinst', 'sbent'))
-        self._configure_channels(kind)
+        # a sound listed with its variants or mixes plays through them, the first being the whole sound
+        listing = self._is_listing(it)
+        self.player.setVisible(not listing and kind in ('entry', 'seq', 'centry', 'cstrmlayer', 'dseq', 'strm', 'sfsnd', 'sfvar', 'sfinst', 'sbent'))
+        self._configure_channels(None if listing else kind)
+        if kind in ('entry', 'seq') and isinstance(sdat, SdatFile):
+            self._offer_track_mixes(sdat, kind, it)
         for lbl in (self.lbl_bank, self.lbl_format, self.lbl_volume, self.lbl_duration, self.lbl_loop, self.lbl_status):
             lbl.setText('-')
         shown_banks = []
@@ -1532,7 +1550,9 @@ class MainWindow(QMainWindow):
             self.lbl_volume.setText(str(entry.volume))
             variant = self._current_ds_variant()
             if variant is not None:
-                self.lbl_where.setText(f'{self.lbl_where.text()}, v{variant + 1}')
+                self.lbl_where.setText(f'{self.lbl_where.text()}, v{variant}')
+            if it.data(0, ROLE_MIX) is not None:
+                self.lbl_where.setText(f'{self.lbl_where.text()}, {it.text(0)} ({it.text(2)})')
             self._show_render(self._cache.get(self._cache_key(sk, seqarc, entry, variant)))
             if sdat is not None:
                 shown_banks = [lambda p, b=entry.bank_id: self._fill_sdat_bank(p, sdat, b)]
@@ -1625,7 +1645,7 @@ class MainWindow(QMainWindow):
             self.lbl_kind.setText(SDFD_KINDS[sound.kind][1])
             where = f'{sound.block:03d} {sdfd_block_name(sound.block)} [{sound.id}]'
             if variant is not None:
-                where += f', v{variant + 1}'
+                where += f', v{variant}'
             self.lbl_where.setText(where)
             if sound.variants:
                 banks = sound.banks(variant or 0)
@@ -2055,8 +2075,29 @@ class MainWindow(QMainWindow):
             return
         self.play_selected()
 
+    def _is_listing(self, it):
+        """Returns true for a sound listed with its variants, draws or mixes, which only opens on them like a folder.
+
+        A multi-channel stream stays playable, its whole file holding every channel pair.
+        """
+        if it is None or it.childCount() == 0:
+            return False
+        kind = it.data(0, ROLE_KIND)
+        if kind in ('entry', 'seq', 'sfsnd'):
+            return True
+        if kind != 'centry':
+            return False
+        arch = self._sdats[self._sdat_key_for(it)][1]
+        return arch.kind_label(arch.sound(it.data(0, ROLE_INDEX))) in ('req', 'evt', 'seq')
+
     def play_selected(self):
         """Starts playback of the selected item, dispatching on its kind."""
+        current = self.tree.currentItem()
+        if self._is_listing(current):
+            nouns = {'v': 'variants', 'd': 'draws', 'm': 'mixes'}
+            first = current.child(0).text(0)[:1]
+            self.statusBar().showMessage(f'{current.text(0)}: {current.childCount()} {nouns.get(first, "entries")}, select one')
+            return
         arch, csk, sound = self._current_ctr_sound()
         if sound is not None:
             self._play_ctr(arch, csk, sound)
@@ -2067,10 +2108,6 @@ class MainWindow(QMainWindow):
             return
         farch, fsk, fsound, fvariant = self._current_sdfd_sound()
         if fsound is not None:
-            labels = fsound.variants
-            if fvariant is None and len(labels) > 1:
-                self.statusBar().showMessage(f'{fsound.name}: {len(labels)} variants, select one')
-                return
             rate = self.settings['rate']
             variant = fvariant or 0
             self._play_sdfd(fsk, farch, fsound.name, lambda a, ch, s=fsound: render_sdfd_one(a, s, rate, variant=variant, channels=ch))
@@ -2277,7 +2314,7 @@ class MainWindow(QMainWindow):
                 arch = self._sdats[key[1]][1]
                 self.statusBar().showMessage(f'{res.name} {layer_label(arch, arch.sound(key[3]), layer)}: {res.duration:.2f}s')
             elif key[2] == 'sdfd' and key[4] is not None:
-                self.statusBar().showMessage(f'{res.name} v{key[4] + 1}: {res.duration:.2f}s')
+                self.statusBar().showMessage(f'{res.name} v{key[4]}: {res.duration:.2f}s')
         else:
             self.player.clear()
             self.statusBar().showMessage(f'{res.name}: {res.status} ({res.error})' if res.error else '')
@@ -2340,6 +2377,18 @@ class MainWindow(QMainWindow):
         if kind in ('strm', 'sfinst', 'sbent'):
             return 0, ('voices',)
         return None
+
+    def _offer_track_mixes(self, sdat, kind, it):
+        """Offers the game's mixes of the selected sequence and every mask of its code in the channel panel, applying the mix of a mix item."""
+        mixes = sdat.track_mixes(it.data(0, ROLE_INDEX)) if kind == 'seq' else []
+        presets = [('mix 0: all tracks', 0)] if mixes else []
+        presets += [(f'mix {k + 1}: {mask_label(mask)}', mask) for k, mask in enumerate(mixes)]
+        presets += [(mask_label(mask), mask) for mask in sdat.track_presets if mask not in mixes]
+        self.channel_panel.set_presets(presets)
+        # mix 0 is the whole sequence, played like the sequence itself
+        mask = it.data(0, ROLE_MIX)
+        if mask:
+            self.channel_panel.apply_mask(mask)
 
     def _configure_channels(self, kind):
         """Shows the channel panel for a sound whose channels can be seen, with its voice count and units."""

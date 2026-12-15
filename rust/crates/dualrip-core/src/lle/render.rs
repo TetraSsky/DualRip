@@ -1064,12 +1064,15 @@ impl LleRenderer {
         // mixed until a sound is heard, so the length pass knows a silent render
         let mix = self.recording && (produce || !self.audible);
         let order: Vec<usize> = (0..16).filter(|&ch| self.d.hw.active[ch]).collect();
-        // the track of each voice, numbered as the sequence opened them
+        // the track of each voice, by its number in the sequence as the player's table holds it
         let owners: Vec<i32> = if self.channels.is_some() && mix {
+            let player = self.player;
+            let numbers = self.mem().read(player + 8, 16).unwrap_or_default();
             (0..16)
                 .map(|ch| {
-                    let slot = self.voice_state(ch).3;
-                    slot.and_then(|s| tracks.iter().position(|&t| t == s)).map_or(-1, |k| k as i32)
+                    // the track that handed the voice its note, a note too short to be seen linked included
+                    let slot = self.watch().voice_note[ch].map(|n| n.0);
+                    slot.and_then(|s| numbers.iter().position(|&b| b != 0xFF && u32::from(b) == s)).map_or(-1, |k| k as i32)
                 })
                 .collect()
         } else {

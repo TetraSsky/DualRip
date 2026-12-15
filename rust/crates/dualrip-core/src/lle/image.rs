@@ -76,6 +76,11 @@ pub fn arm7_sections(rom: &[u8]) -> Vec<(u32, Vec<u8>)> {
     let Some(code) = rom.get(off..off.saturating_add(size)) else {
         return Vec::new();
     };
+    program_sections(code, ram, pointer)
+}
+
+/// Returns the (RAM address, bytes) of the main part of a loaded program and of each section it copies at boot.
+pub(crate) fn program_sections(code: &[u8], ram: u32, pointer: u32) -> Vec<(u32, Vec<u8>)> {
     let Some((begin, stop, mut data, entry)) = settings(code, ram, pointer) else {
         return vec![(ram, code.to_vec())];
     };

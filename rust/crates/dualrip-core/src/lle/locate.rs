@@ -146,9 +146,11 @@ fn bl_sites(code: &Code, mode: Mode, start: u32, end: u32) -> Vec<(u32, u32)> {
     code.run(mode, start, end).iter().filter(|x| x.kind == Kind::Call).filter_map(|x| Some((x.addr as u32, x.target? as u32))).collect()
 }
 
-/// Returns the driver's entry points, or None when the program has no runnable driver.
-pub fn locate(sections: &[(u32, Vec<u8>)]) -> Option<Entry> {
-    let code = Code { secs: sections.iter().filter(|(_, d)| !d.is_empty()).map(|(b, d)| (*b, d.as_slice())).collect() };
+/// Calls of a function in order: site and target.
+type Calls = Vec<(u32, u32)>;
+
+/// Returns the sound thread function and the call sites of its main loop, found from the random number generator's constants.
+fn thread(code: &Code) -> Option<(Mode, u32, Calls)> {
     let calls = code.calls();
     let mut found = None;
     'pools: for &(base, data) in &code.secs {
@@ -160,8 +162,8 @@ pub fn locate(sections: &[(u32, Vec<u8>)]) -> Option<Entry> {
             near.sort_unstable_by(|a, b| b.cmp(a));
             for t in near {
                 for &(mode, site) in &calls[&t] {
-                    let Some(start) = func_start(&code, mode, site) else { continue };
-                    let seq = bl_sites(&code, mode, start, site + 4);
+                    let Some(start) = func_start(code, mode, site) else { continue };
+                    let seq = bl_sites(code, mode, start, site + 4);
                     if seq.len() >= 15 && seq.last().map(|s| s.1) == Some(t) {
                         found = Some((mode, start, seq));
                         break 'pools;
@@ -170,26 +172,45 @@ pub fn locate(sections: &[(u32, Vec<u8>)]) -> Option<Entry> {
             }
         }
     }
-    let (mode, start, seq) = found?;
-    let thumb = u32::from(mode == Mode::Thumb);
-    let lp: Vec<u32> = seq[seq.len() - 7..].iter().map(|s| s.1).collect();
-    let cp = lp[2];
+    found
+}
+
+/// Returns the case targets of the switch on the command number in the command processing function at cp.
+fn command_table(code: &Code, mode: Mode, cp: u32) -> Option<Vec<u32>> {
     let ins = code.run(mode, cp, cp + 0x200);
-    let mut start_seq = None;
     for (i, c) in ins.iter().enumerate() {
         let (Kind::Cmp, Some(lim)) = (c.kind, c.imm) else { continue };
         let Some((sbase, sdata)) = code.section(c.addr as u32) else { continue };
         let win: Vec<Insn> =
             ins[i + 1..ins.len().min(i + 1 + WINDOW)].iter().filter_map(|x| decode(sdata, mode, x.addr - i64::from(sbase))).collect();
         if let Some((targets, _)) = decode_table(sdata, mode, &win, lim) {
-            let case0 = (targets[0] + i64::from(sbase)) as u32;
-            if let Some(&(_, first)) = bl_sites(&code, mode, case0, case0 + 0x40).first() {
-                start_seq = Some(first);
-                break;
+            let targets: Vec<u32> = targets.iter().map(|&t| (t + i64::from(sbase)) as u32).collect();
+            // the first case starts a sequence, which calls a function
+            if !bl_sites(code, mode, targets[0], targets[0] + 0x40).is_empty() {
+                return Some(targets);
             }
         }
     }
-    let start_seq = start_seq?;
+    None
+}
+
+/// Returns the case targets of the driver's command switch, by command number, and whether the driver is Thumb code.
+pub(crate) fn command_cases(sections: &[(u32, Vec<u8>)]) -> Option<(bool, Vec<u32>)> {
+    let code = Code { secs: sections.iter().filter(|(_, d)| !d.is_empty()).map(|(b, d)| (*b, d.as_slice())).collect() };
+    let (mode, _, seq) = thread(&code)?;
+    let cp = seq[seq.len() - 7..].get(2)?.1;
+    Some((mode == Mode::Thumb, command_table(&code, mode, cp)?))
+}
+
+/// Returns the driver entry points of an ARM7 program, or None when they cannot be found.
+pub fn locate(sections: &[(u32, Vec<u8>)]) -> Option<Entry> {
+    let code = Code { secs: sections.iter().filter(|(_, d)| !d.is_empty()).map(|(b, d)| (*b, d.as_slice())).collect() };
+    let (mode, start, seq) = thread(&code)?;
+    let thumb = u32::from(mode == Mode::Thumb);
+    let lp: Vec<u32> = seq[seq.len() - 7..].iter().map(|s| s.1).collect();
+    let cp = lp[2];
+    let cases = command_table(&code, mode, cp)?;
+    let start_seq = bl_sites(&code, mode, cases[0], cases[0] + 0x40).first()?.1;
     let first_literal = |at: u32| code.run(mode, at, at + 0x60).iter().find_map(|x| code.literal(mode, x));
     let players = first_literal(start_seq)?;
     let shared_ptr = code.run(mode, lp[5], lp[5] + 0x40).iter().find_map(|x| code.literal(mode, x))?;

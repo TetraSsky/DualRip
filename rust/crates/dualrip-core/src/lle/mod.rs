@@ -26,6 +26,8 @@ pub struct SoundProgram {
     pub sections: Vec<(u32, Vec<u8>)>,
     /// Entry points of the sound driver.
     pub entry: locate::Entry,
+    /// Track masks the game's code mutes on its sequences.
+    pub mixes: crate::trackmix::TrackMixes,
 }
 
 impl SoundProgram {
@@ -33,6 +35,7 @@ impl SoundProgram {
     pub fn from_rom(rom: &[u8]) -> Option<SoundProgram> {
         let sections = image::arm7_sections(rom);
         let entry = locate::locate(&sections)?;
-        Some(SoundProgram { sections, entry })
+        let mixes = crate::trackmix::find(rom, &sections);
+        Some(SoundProgram { sections, entry, mixes })
     }
 }

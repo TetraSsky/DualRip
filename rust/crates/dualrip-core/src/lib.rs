@@ -18,6 +18,7 @@ pub mod sbin;
 pub mod sdat;
 pub mod sdfd;
 pub mod sha256;
+pub mod trackmix;
 pub mod wav;
 pub mod wwise;
 

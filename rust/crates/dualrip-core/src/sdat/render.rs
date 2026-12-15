@@ -357,8 +357,9 @@ impl LiveRenderer {
             let block = block.filter(|_| mix);
             let heard = match (self.channels.as_mut().filter(|_| tapping), &block) {
                 (Some(view), Some(block)) => {
-                    let track = self.ply.channels[index].track_id;
-                    let program = usize::try_from(track).ok().and_then(|t| self.ply.tracks.get(t)).map_or(-1, |t| t.patch);
+                    // the track by its number in the sequence, the number the driver's track masks use
+                    let slot = usize::try_from(self.ply.channels[index].track_id).ok().and_then(|t| self.ply.tracks.get(t));
+                    let (track, program) = slot.map_or((-1, -1), |t| (i32::from(t.num), t.patch));
                     view.take(index, Owner { track, program }, &block.left, &block.right)
                 }
                 _ => true,

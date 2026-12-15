@@ -776,7 +776,7 @@ pub fn render_variants(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, re
             match found.iter_mut().find(|(_, first)| first.audio.is_some() && first.audio == res.audio) {
                 Some((same, _)) => same.push(k),
                 None => {
-                    res.variant = format!("v{}", k + 1);
+                    res.variant = format!("v{k}");
                     found.push((vec![k], res));
                 }
             }
@@ -817,12 +817,47 @@ pub fn render_variants(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, re
             out.push(res);
         }
     }
-    // the renders are the entry's variants, numbered in order
+    // the renders are the entry's variants, numbered in order from 0
     if out.len() > 1 {
         for (k, res) in out.iter_mut().enumerate() {
-            res.variant = format!("v{}", k + 1);
+            res.variant = format!("v{k}");
             res.name = res.name.replacen(&format!("{} (", entry.name), &format!("{} ({}, ", entry.name, res.variant), 1);
         }
+    }
+    out
+}
+
+/// Returns the masks of the tracks the game mutes on a sequence, empty when its code does not tie any to it.
+pub fn sequence_mixes(sdat: &Sdat, sid: usize) -> &[u16] {
+    let mixes = sdat.program.as_ref().and_then(|program| u32::try_from(sid).ok().and_then(|q| program.mixes.sequences.get(&q)));
+    mixes.map_or(&[], Vec::as_slice)
+}
+
+/// Returns the renders of a sequence with each set of tracks its game mutes, one per union of its masks.
+///
+/// A mix that sounds like the plain renders or an earlier mix, or that leaves nothing heard, makes no file.
+pub fn render_mixes(
+    sdat: &Sdat,
+    blob: &[u8],
+    entry: &SeqEntry,
+    rate: f64,
+    resolver: &BankResolver,
+    masks: &[u16],
+    plain: &[RenderResult],
+) -> Vec<RenderResult> {
+    let mut out: Vec<RenderResult> = Vec::new();
+    for mask in crate::trackmix::combos(masks) {
+        let tracks: Vec<usize> = (0..16).filter(|&t| mask >> t & 1 != 0).collect();
+        let view = Channels::new(Unit::Tracks, (0..16).map(|t| mask >> t & 1 != 0).collect());
+        let mut res = render_one(sdat, blob, entry, rate, resolver, &[], &[], Some(&view));
+        res.taps = None;
+        if !matches!(res.status, "ok" | "loop") || plain.iter().chain(&out).any(|other| other.audio.is_some() && other.audio == res.audio) {
+            continue;
+        }
+        res.variant = format!("m{}", out.len() + 1);
+        let noun = if tracks.len() == 1 { "track" } else { "tracks" };
+        res.name = format!("{} (mix {}: {noun} {} muted)", entry.name, out.len() + 1, spans(&tracks));
+        out.push(res);
     }
     out
 }
@@ -1059,7 +1094,16 @@ pub fn rip_sequences(
             note = resolver.note();
         }
         let entry = SeqEntry { index: sid, name: name.clone(), bank_id, volume, priority: i32::from(sequence.channel_pressure), offset: Some(0) };
-        let variants = render_variants(sdat, &blob, &entry, rate, &resolver);
+        let mut variants = render_variants(sdat, &blob, &entry, rate, &resolver);
+        let mixes = render_mixes(sdat, &blob, &entry, rate, &resolver, sequence_mixes(sdat, sid), &variants);
+        // with its mixes, the whole sequence is mix 0, so every file of the sequence has its suffix
+        if let [whole] = variants.as_mut_slice() {
+            if !mixes.is_empty() && whole.variant.is_empty() {
+                whole.variant = "m0".to_string();
+                whole.name = format!("{} (mix 0: all tracks)", entry.name);
+            }
+        }
+        variants.extend(mixes);
         keep_sdat(batch, variants, sid, &name, "seq", Some(volume))
     })?;
     let total = seq_ids.len();
@@ -1233,9 +1277,9 @@ pub fn rip_ctr_folder(
             for (ks, variant_res, variant_pcm) in found {
                 let first = ks[0];
                 if let Some(variant_pcm) = variant_pcm.filter(|_| variant_res.status == "ok" || variant_res.status == "loop") {
-                    batch.write(&format!("{}_v{}.wav", sanitize(&sound.name), first + 1), &ctr_archive::encode(&variant_pcm))?;
+                    batch.write(&format!("{}_v{first}.wav", sanitize(&sound.name)), &ctr_archive::encode(&variant_pcm))?;
                 }
-                let name = format!("{} (v{}, {})", sound.name, first + 1, picked.label_of(&ks));
+                let name = format!("{} (v{first}, {})", sound.name, picked.label_of(&ks));
                 batch.row(manifest_row(&variant_res, &name, kind, &bank, volume), variant_res.status);
                 files += 1;
                 written += 1;
@@ -1267,7 +1311,7 @@ pub fn rip_ctr_folder(
                 for k in wanted_layers(total_layers, layers, sound.index) {
                     let (variant_res, variant_pcm) = render_ctr_one(archive, sound, rate, false, Some(k));
                     // a variant of an event is v, a draw of a request is d
-                    let tag = format!("{}{}", if kind == "evt" { "v" } else { "d" }, k + 1);
+                    let tag = format!("{}{k}", if kind == "evt" { "v" } else { "d" });
                     if let Some(variant_pcm) = variant_pcm.filter(|_| variant_res.status == "ok" || variant_res.status == "loop") {
                         batch.write(&format!("{}_{tag}.wav", sanitize(&sound.name)), &ctr_archive::encode(&variant_pcm))?;
                     }
@@ -1472,14 +1516,14 @@ pub fn rip_sdfd_folder(
         let mut last = None;
         for k in wanted {
             let (res, pcm) = render_sdfd_one(archive, sound, k, rate, false, None);
-            let file = if count > 1 { format!("{}_v{}", sanitize(&sound.name()), k + 1) } else { sanitize(&sound.name()) };
+            let file = if count > 1 { format!("{}_v{k}", sanitize(&sound.name())) } else { sanitize(&sound.name()) };
             if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
                 batch.write(&format!("{file}.wav"), &wav::encode(&pcm.interleaved(), 2, pcm.rate, wav_loops(pcm.loop_marks)))?;
             }
             let label = sound.variant_label(k);
             let name = match (count > 1, label.is_empty()) {
-                (true, true) => format!("{} (v{})", sound.name(), k + 1),
-                (true, false) => format!("{} (v{}, {label})", sound.name(), k + 1),
+                (true, true) => format!("{} (v{k})", sound.name()),
+                (true, false) => format!("{} (v{k}, {label})", sound.name()),
                 (false, true) => sound.name(),
                 (false, false) => format!("{} ({label})", sound.name()),
             };

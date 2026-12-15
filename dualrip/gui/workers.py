@@ -58,9 +58,9 @@ class _ThreadWorker(QObject):
 def layer_label(archive, sound, layer):
     """Returns the label of one layer of a sound: d and its draw for a request, v and its variant for an event or a sequence, its channel pair for a stream."""
     if archive.kind_label(sound) == 'req':
-        return f'd{layer + 1}'
+        return f'd{layer}'
     if archive.kind_label(sound) in ('evt', 'seq'):
-        return f'v{layer + 1}'
+        return f'v{layer}'
     return f'c{2 * layer}-{2 * layer + 1}'
 
 
