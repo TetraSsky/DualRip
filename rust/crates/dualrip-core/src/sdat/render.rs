@@ -7,7 +7,7 @@ use super::sequencer::Player;
 use super::swar::DecodedWave;
 use crate::channels::{Channels, Owner, Recorded};
 use crate::choices::Forced;
-use crate::period::{digest, loop_end};
+use crate::period::{digest, loop_end, outlasts, rests_to_jump};
 
 /// Output of a finished render.
 pub struct Rendered {
@@ -127,15 +127,14 @@ impl LiveRenderer {
         }
         let blob = &self.ply.blob;
         let Some(at) = trk.note_at else { return false };
-        // 0x94 is the goto command
-        if trk.pos != at || at + 3 >= blob.len() || blob[at] != 0x94 {
+        // 0x80 is the rest command, 0x94 the goto
+        let Some(span) = rests_to_jump(|p| blob.get(p).copied(), at, 0x80, 0x94, false) else { return false };
+        if !span.positions.contains(&trk.pos) || !outlasts(trk.note_len, &span) {
             return false;
         }
-        if !self.ply.channels.iter().any(|c| c.state != CS_NONE && c.note_pos == Some((t, at))) {
-            return false;
-        }
-        let dest = usize::from(blob[at + 1]) | usize::from(blob[at + 2]) << 8 | usize::from(blob[at + 3]) << 16;
-        trk.visited.contains_key(&dest)
+        // the channel of the track's last note still plays it
+        let Some(c) = trk.note_chn.and_then(|k| self.ply.channels.get(k)) else { return false };
+        c.state != CS_NONE && c.note_pos == Some((t, at)) && trk.visited.contains_key(&span.target)
     }
 
     /// Feeds the state to the repetition, then looks for the loop.
@@ -186,7 +185,7 @@ impl LiveRenderer {
             }
         }
         let recent = self.recent();
-        for c in &ply.channels {
+        for (k, c) in ply.channels.iter().enumerate() {
             // a note of the last period counts down as the one a period before did
             if c.state == CS_NONE || recent.is_some_and(|r| c.starts.since.is_some_and(|s| s >= r)) {
                 continue;
@@ -194,7 +193,7 @@ impl LiveRenderer {
             // a counting note ends by itself unless its track holds it
             if !frozen && c.note_length > 0 {
                 let Some((t, at)) = c.note_pos else { return false };
-                if ply.tracks[t].note_at != Some(at) || !self.holds(t) {
+                if ply.tracks[t].note_at != Some(at) || ply.tracks[t].note_chn != Some(k) || !self.holds(t) {
                     return false;
                 }
             }

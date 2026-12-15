@@ -9,7 +9,7 @@ use super::CtrProgram;
 use crate::channels::{Channels, Recorded};
 use crate::choices::{forced_at, Forced};
 use crate::lle::driver::Mem;
-use crate::period::{digest, loop_end, Passes, Repetition};
+use crate::period::{digest, loop_end, outlasts, rests_to_jump, Passes, Repetition};
 
 /// Output rate of the DSP, in samples per second.
 pub const RATE: u32 = 32728;
@@ -99,6 +99,17 @@ fn r32(mem: &mut Mem, a: u32) -> u32 {
     mem.r32(a).unwrap_or(0)
 }
 
+/// How a render teaches the driver's fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Learn {
+    /// The sound is played for its own sake.
+    Play,
+    /// The sound teaches until one of its notes gets no voice while none has played.
+    Glance,
+    /// The sound teaches to its end.
+    Full,
+}
+
 /// Driver state of one sound, tracked from the driver's stores.
 struct Rules {
     learned: Learned,
@@ -148,6 +159,8 @@ struct Rules {
     final_at: Option<u64>,
     /// Whether the sound is played to learn the driver, until it is known.
     learn: bool,
+    /// Whether a note got no voice while no voice had played yet.
+    voiceless: bool,
     /// Whether a track played a note since the last step.
     noted: bool,
     /// Channel -> recent words, while the LFO counters are unknown.
@@ -157,6 +170,8 @@ struct Rules {
     /// Channels the driver updated in the last frame.
     live: Vec<u32>,
     channel_note: HashMap<u32, (u32, u32)>, // channel -> (track, read position after it) of its last note
+    /// Channel of each track's last note.
+    note_channel: HashMap<u32, u32>,
     /// Channel -> output sample its last note started at.
     channel_since: HashMap<u32, u64>,
     /// Channel -> the length its last note was given.
@@ -361,6 +376,11 @@ impl Rules {
         let ch = r[0];
         for (t, length, wait, at, tick) in list {
             self.last_note.insert(t, (length, at));
+            if ch == 0 {
+                // a note that got no channel leaves none to hold
+                self.note_channel.remove(&t);
+                self.voiceless |= self.channels.is_empty();
+            }
             // a track that plays a note went on: holding starts over
             self.noted = true;
             if ch != 0 && !self.channels.contains(&ch) {
@@ -368,6 +388,7 @@ impl Rules {
             }
             if ch != 0 {
                 self.channel_note.insert(ch, (t, at));
+                self.note_channel.insert(t, ch);
                 self.channel_since.insert(ch, now);
                 self.channel_length.insert(ch, length);
                 match tick.filter(|_| length > 0) {
@@ -602,15 +623,15 @@ impl Rules {
         if self.track_waits(mem, t) {
             return true;
         }
-        let (Some(&(_, at)), Some(st)) = (self.last_note.get(&t), self.trk.get(&t)) else { return false };
-        if r32(mem, t + POS) != at || r8(mem, at) != JUMP {
+        let (Some(&(length, at)), Some(st)) = (self.last_note.get(&t), self.trk.get(&t)) else { return false };
+        let now = r32(mem, t + POS);
+        let Some(span) = rests_to_jump(|p| Some(r8(mem, p as u32)), at as usize, WAIT, JUMP, true) else { return false };
+        if !span.positions.contains(&(now as usize)) || !outlasts(i64::from(length), &span) {
             return false;
         }
-        if !self.live.iter().any(|ch| self.channel_note.get(ch) == Some(&(t, at))) {
-            return false;
-        }
-        let target = (u32::from(r8(mem, at + 1)) << 16) | (u32::from(r8(mem, at + 2)) << 8) | u32::from(r8(mem, at + 3));
-        st.visited.contains_key(&target)
+        // the channel of the track's last note still plays it
+        let Some(ch) = self.note_channel.get(&t) else { return false };
+        self.live.contains(ch) && self.channel_note.get(ch) == Some(&(t, at)) && st.visited.contains_key(&(span.target as u32))
     }
 
     // the loop found in what the DSP takes
@@ -675,7 +696,9 @@ impl Rules {
             }
             // a note counting its length down ends by itself, unless its track holds it to the end of its pass
             if r32(mem, ch + rel) as i32 > 0 {
-                let held = self.channel_note.get(&ch).is_some_and(|&(t, at)| self.last_note.get(&t).is_some_and(|n| n.1 == at) && self.holds(mem, t));
+                let held = self.channel_note.get(&ch).is_some_and(|&(t, at)| {
+                    self.last_note.get(&t).is_some_and(|n| n.1 == at) && self.note_channel.get(&t) == Some(&ch) && self.holds(mem, t)
+                });
                 if !held {
                     return false;
                 }
@@ -961,6 +984,8 @@ pub struct CtrLleRenderer {
     hold_seconds: f64,
     /// Whether the sound is played to learn the driver.
     learn: bool,
+    /// Whether the render stops at a note that got no voice while none has played.
+    glance: bool,
     /// Output samples emitted so far.
     pub emitted: u64,
     /// Whether the render has ended.
@@ -980,11 +1005,12 @@ impl CtrLleRenderer {
         groups: &HashMap<usize, Vec<u8>>,
         files: &[SoundFile],
         hold_seconds: f64,
-        learn: bool,
+        learning: Learn,
         forced: Vec<Forced>,
         view: Option<Channels>,
     ) -> Result<CtrLleRenderer, String> {
         let a = program.addresses.clone().ok_or("the sound library was not found")?;
+        let (learn, glance) = (learning != Learn::Play, learning == Learn::Glance);
         let mut rules = Rules {
             learned: program.learned.clone(),
             forced,
@@ -1022,11 +1048,13 @@ impl CtrLleRenderer {
             exact_pass: None,
             final_at: None,
             learn,
+            voiceless: false,
             noted: false,
             lfo_seen: HashMap::new(),
             lfo_last: HashMap::new(),
             live: Vec::new(),
             channel_note: HashMap::new(),
+            note_channel: HashMap::new(),
             channel_since: HashMap::new(),
             channel_length: HashMap::new(),
             channel_end: HashMap::new(),
@@ -1062,8 +1090,18 @@ impl CtrLleRenderer {
         rules.park_at = pl.alloc(0x10);
         pl.p.write(rules.park_at, &PARK_CODE)?;
         pl.p.k.watch = Some((REGION, REGION + REGION_SIZE - 1));
-        let mut r =
-            CtrLleRenderer { pl, rules, hold_seconds, learn, emitted: 0, finished: false, ended_at: None, stalled: false, play: HashMap::new() };
+        let mut r = CtrLleRenderer {
+            pl,
+            rules,
+            hold_seconds,
+            learn,
+            glance,
+            emitted: 0,
+            finished: false,
+            ended_at: None,
+            stalled: false,
+            play: HashMap::new(),
+        };
         let sound = r.pl.setup(&mut r.rules, sound_index)?;
         if sound != 0 {
             r.start(sound)?;
@@ -1279,7 +1317,9 @@ impl CtrLleRenderer {
         }
         let view = self.pl.p.k.view();
         self.rules.end_if_inert(view, &mut self.pl.p.k.mem);
-        if self.rules.final_at.is_none() && (self.done() || (self.learn && known)) {
+        // a sequence whose notes get no voice teaches no voice field
+        let mute = self.glance && self.rules.voiceless;
+        if self.rules.final_at.is_none() && (self.done() || (self.learn && known) || mute) {
             self.finished = true;
             let end = self.end();
             return Ok(self.emit(end, produce));

@@ -22,6 +22,7 @@ use crate::ctr::sndtable::{CurveSet, DirectionSet, Request, RequestTable, WaveBa
 use crate::ctr::sound::{build_group_variants, SoundContext, Variant};
 use crate::dse::Error;
 use crate::export::Pcm;
+use crate::lle3ds::Learn;
 use crate::wwise::engine::MediaRef;
 use crate::wwise::set::WwiseSet;
 
@@ -832,14 +833,14 @@ impl CtrArchive {
     /// Returns the sequence rendered by the game's own driver, or None to let the engine render it.
     fn render_lle(&mut self, sound: &Sound, forced: &[Forced]) -> Option<Rendered> {
         self.driver.as_ref()?.get()?.lock().unwrap().addresses.as_ref()?;
-        self.learn_driver();
+        self.learn_driver(sound);
         // the driver's voices take no known track, so its view is by voice
         let view = self.view.as_ref().map(|v| Channels::recording(Unit::Voices, v.muted.clone(), recording_step(crate::lle3ds::RATE)));
-        self.render_lle_for(sound, false, forced, view)
+        self.render_lle_for(sound, Learn::Play, forced, view)
     }
 
-    /// Plays the archive's sequences in index order to learn the driver's timing.
-    fn learn_driver(&mut self) {
+    /// Plays the sound asked for, then the archive's other sequences in index order, to learn the driver's timing.
+    fn learn_driver(&mut self, first: &Sound) {
         if self.learnt {
             return;
         }
@@ -847,18 +848,24 @@ impl CtrArchive {
         let mut seqs: Vec<Sound> = self.folders.iter().flat_map(|f| f.sounds.iter()).filter(|s| s.kind_label() == "seq").cloned().collect();
         seqs.sort_by_key(|s| s.index);
         seqs.dedup_by_key(|s| s.index);
-        for sound in &seqs {
-            match self.driver.as_ref().and_then(|driver| driver.get()) {
-                None => return,
-                Some(program) if program.lock().unwrap().knows_driver() => return,
-                Some(_) => {}
+        // the same driver fields show in any sequence
+        seqs.retain(|s| s.index != first.index);
+        seqs.insert(0, first.clone());
+        // a first round leaves each sequence at its first note that gets no voice, a second plays them to their end
+        for learn in [Learn::Glance, Learn::Full] {
+            for sound in &seqs {
+                match self.driver.as_ref().and_then(|driver| driver.get()) {
+                    None => return,
+                    Some(program) if program.lock().unwrap().knows_driver() => return,
+                    Some(_) => {}
+                }
+                let _ = self.render_lle_for(sound, learn, &[], None);
             }
-            let _ = self.render_lle_for(sound, true, &[], None);
         }
     }
 
     /// Renders one sequence with the game's own driver, or None when the driver cannot render it.
-    fn render_lle_for(&mut self, sound: &Sound, learn: bool, forced: &[Forced], view: Option<Channels>) -> Option<Rendered> {
+    fn render_lle_for(&mut self, sound: &Sound, learn: Learn, forced: &[Forced], view: Option<Channels>) -> Option<Rendered> {
         let csar = self.csar.clone()?;
         if self.files.is_none() {
             self.files = Some(crate::lle3ds::SoundFiles::new(&self.groups));

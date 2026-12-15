@@ -221,6 +221,10 @@ pub struct TrackState {
     pub wait_chn: bool,
     /// Read position right after its last note.
     pub note_at: Option<usize>,
+    /// Length in ticks of its last note.
+    pub note_len: i64,
+    /// Channel of its last note.
+    pub note_chn: Option<usize>,
     /// Read positions seen, with the time of each.
     pub visited: HashMap<usize, (i64, i64)>,
 }
@@ -545,6 +549,8 @@ impl Player {
         track.wait_chn = false;
         track.visited = HashMap::new();
         track.note_at = None;
+        track.note_len = 0;
+        track.note_chn = None;
         track.over_active = false;
         track.last_comparison = true;
         track.update_flags = [false; 5];
@@ -1109,6 +1115,8 @@ impl Player {
                     trk.porta_key = key;
                     if !tied {
                         trk.note_at = Some(trk.pos);
+                        trk.note_len = i64::from(length);
+                        trk.note_chn = Some(channel as usize);
                         self.channels[channel as usize].note_pos = Some((tracker, trk.pos));
                     }
                 }
