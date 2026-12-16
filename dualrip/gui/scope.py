@@ -398,6 +398,7 @@ class ChannelPanel(QFrame):
             cell = ChannelCell(number, self.body)
             cell.set_title(self._name(number, None))
             cell.toggled.connect(self._changed)
+            cell.show()
             self._cells.append(cell)
         self._cells.sort(key=lambda cell: cell.index)
         self._place()
