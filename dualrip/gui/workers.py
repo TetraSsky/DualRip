@@ -21,6 +21,11 @@ from .._core import (
     rip_sdfd_folder,
     rip_sequences,
     rip_streams,
+    rip_wave_archive,
+    rip_ctr_war,
+    rip_dse_samples,
+    rip_sdfd_samples,
+    sdfd_waves,
     write_sound,
     preview_variables,
     sequence_renderer,
@@ -58,9 +63,9 @@ class _ThreadWorker(QObject):
 def layer_label(archive, sound, layer):
     """Returns the label of one layer of a sound: d and its draw for a request, v and its variant for an event or a sequence, its channel pair for a stream."""
     if archive.kind_label(sound) == 'req':
-        return f'd{layer + 1}'
+        return f'd{layer}'
     if archive.kind_label(sound) in ('evt', 'seq'):
-        return f'v{layer + 1}'
+        return f'v{layer}'
     return f'c{2 * layer}-{2 * layer + 1}'
 
 
@@ -129,7 +134,9 @@ class _LiveWorker(_ThreadWorker):
         self._channels = (unit, list(muted))
 
     def set_channels(self, unit, muted):
-        """Sets the channel view of the mix, the buffered audio being replaced by the new mix without a gap."""
+        """Sets the channel view of the mix, the buffered audio being replaced by the new mix without a gap, and nothing done for the same view."""
+        if (unit, list(muted)) == self._channels:
+            return
         self.use_channels(unit, muted)
         self._remix.set()
 
@@ -287,6 +294,10 @@ class LiveWorker(_LiveWorker):
     def _racer(self, token):
         """Run the renderer without audio output to record checkpoints, length and loop marks."""
         try:
+            if self._entry.volume == 0:
+                # an entry at volume zero is silent whatever its sequence sets
+                self._emit(self.meta, self._key, render_one(self._sdat, self._seqarc, self._entry, self._rate, self._resolver))
+                return True
             r = self._new_renderer()
             self._ckpts.add(r.snapshot())
             target = RACE_STEP_FRAMES
@@ -337,9 +348,13 @@ class LiveWorker(_LiveWorker):
         token = audio.live_begin(self._rate)
 
         # length and loop marks are known before the first sample plays
-        self._racer(token)
+        # a silent entry is reported without playing
+        silent = self._racer(token)
 
         if token is None or self._cancel.is_set():
+            return
+        if silent:
+            audio.live_end(token)
             return
         self._stream(token, renderer, loops=True)
 
@@ -386,6 +401,10 @@ class CtrLiveWorker(_LiveWorker):
     def _racer(self, token):
         """Run the renderer without audio output to record checkpoints, length and loop marks."""
         try:
+            if self._sound.volume == 0:
+                # a sound at volume zero is silent whatever its sequence sets
+                self._emit(self.meta, self._key, render_ctr_one(self._archive, self._sound, self._rate, keep_audio=False))
+                return True
             r = self._new_renderer()
             self._ckpts.add(r.snapshot())
             target = RACE_STEP_FRAMES
@@ -427,9 +446,13 @@ class CtrLiveWorker(_LiveWorker):
 
         token = audio.live_begin(self._rate)
 
-        self._racer(token)
+        # a silent entry is reported without playing
+        silent = self._racer(token)
 
         if token is None or self._cancel.is_set():
+            return
+        if silent:
+            audio.live_end(token)
             return
         self._stream(token, renderer, loops=True)
 
@@ -543,6 +566,22 @@ class ChannelExportWorker(_ThreadWorker):
         except Exception as exc:
             self._emit(self.failed, str(exc))
 
+def stored_wave_count(sdat, kind, ident, sel):
+    """Returns the waves a stored-wave job writes: the selected ones, else every wave of the archive or block."""
+    if sel is not None:
+        return len(sel)
+    if kind == 'swar':
+        return next((count for wid, _n, count in sdat.wave_archive_list if wid == ident), 0)
+    if kind == 'dswdl':
+        return sdat.sample_banks.get(ident, 0)
+    if kind == 'cwar':
+        try:
+            return sdat.war_wave_count(ident)
+        except (LookupError, ValueError):
+            return 0
+    return len(sdfd_waves(sdat, ident))
+
+
 class BatchWorker(_ThreadWorker):
     """Writes a list of jobs to disk, reporting progress and supporting cancellation."""
 
@@ -589,6 +628,8 @@ class BatchWorker(_ThreadWorker):
             return len(self._seq_ids(sk, sel))
         if kind == 'strm':
             return len(self._strm_ids(sk, sel))
+        if kind in ('swar', 'sfpool', 'cwar', 'dswdl'):
+            return stored_wave_count(self._sdat(sk), kind, ident, sel)
         if kind == 'carc':
             # counts output files, a stream may produce several
             sdat = self._sdat(sk)
@@ -691,6 +732,22 @@ class BatchWorker(_ThreadWorker):
                         override_map=self._override,
                         progress=progress,
                         should_cancel=self._cancel.is_set,
+                    )
+                elif kind == 'swar':
+                    summary = rip_wave_archive(
+                        sdat, ident, self._out_root, format=self._format, only=sel, progress=progress, should_cancel=self._cancel.is_set
+                    )
+                elif kind == 'dswdl':
+                    summary = rip_dse_samples(
+                        sdat, ident, self._out_root, format=self._format, only=sel, progress=progress, should_cancel=self._cancel.is_set
+                    )
+                elif kind == 'cwar':
+                    summary = rip_ctr_war(
+                        sdat, ident, self._out_root, format=self._format, only=sel, progress=progress, should_cancel=self._cancel.is_set
+                    )
+                elif kind == 'sfpool':
+                    summary = rip_sdfd_samples(
+                        sdat, ident, self._out_root, format=self._format, only=sel, progress=progress, should_cancel=self._cancel.is_set
                     )
                 elif kind == 'strm':
                     summary = rip_streams(

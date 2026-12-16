@@ -52,6 +52,14 @@ impl SoundContext {
         Err(Error::Ambiguous { file: file_id, what: what.to_string(), count: variants.len(), labels })
     }
 
+    /// Returns every copy of one file: the archive's own, else the copy of each group archive that holds a different one.
+    pub fn file_copies(&self, file_id: u32) -> Vec<&[u8]> {
+        if let Some(blob) = self.csar.file_data(file_id) {
+            return vec![blob];
+        }
+        self.variants.get(&file_id).map_or_else(Vec::new, |variants| variants.iter().map(|(blob, _)| blob.as_slice()).collect())
+    }
+
     /// Returns one instrument bank of the archive.
     pub fn bank(&self, bank_item: u32) -> Result<Cbnk, Error> {
         let file_id = self.csar.banks.get(bank_item as usize).ok_or(Error::Truncated)?.0;

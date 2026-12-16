@@ -68,6 +68,8 @@ pub struct Sound {
     pub volume: u32,
     /// Priority against the sound playing on the same player.
     pub priority: u32,
+    /// Offset of its record in the block: the track count, then the track offsets.
+    pub start: usize,
     /// Offsets of its tracks in the block.
     pub tracks: Vec<usize>,
 }
@@ -138,6 +140,63 @@ pub fn sample(block: &[u8], offset: usize) -> Option<Sample> {
     })
 }
 
+/// Returns the sample whose header lies at offset when the hardware can play it: a format and a repeat mode the sound channel has.
+fn playable(block: &[u8], offset: usize) -> Option<Sample> {
+    let found = sample(block, offset)?;
+    // repeat mode 1 loops and 2 plays once, 0 and 3 are not sample modes
+    let repeat = (block[offset + 1] >> 3) & 3;
+    (found.format <= 2 && (repeat == 1 || repeat == 2) && offset + SAMPLE_HEADER + found.size <= block.len()).then_some(found)
+}
+
+/// Returns the offset of the header that follows a sample, the data padded to four bytes.
+fn next_sample(found: &Sample) -> usize {
+    (found.offset + SAMPLE_HEADER + found.size + 3) & !3
+}
+
+/// Returns the offset a chain of playable samples reaches from start, stopping at limit or at the first header the hardware cannot play.
+fn chain_end(block: &[u8], start: usize, limit: usize) -> usize {
+    let mut at = start;
+    while at < limit {
+        match playable(block, at) {
+            Some(found) => at = next_sample(&found),
+            None => break,
+        }
+    }
+    at
+}
+
+/// Returns every sample stored in a block, those no instrument plays included, in storage order.
+///
+/// The samples lie back to back, each padded to four bytes, from the first one an instrument plays up to the first sound record.
+/// Samples stored before that first one are those whose chain of headers lands on it exactly.
+pub fn sample_pool(block: &Block, bytes: &[u8]) -> Vec<Sample> {
+    let played: BTreeSet<usize> = block
+        .banks
+        .iter()
+        .flatten()
+        .filter(|instrument| instrument.kind == KIND_SAMPLE && instrument.sample != 0)
+        .map(|instrument| instrument.sample)
+        .collect();
+    let played: BTreeSet<usize> = played.into_iter().filter(|&offset| playable(bytes, offset).is_some()).collect();
+    let Some(&first) = played.first() else { return Vec::new() };
+    let records: BTreeSet<usize> = block.sounds.iter().map(|sound| sound.start).collect();
+    let limit = records.range(first + 1..).next().copied().unwrap_or(bytes.len());
+    // the instrument records end before any sample
+    let floor = block.banks.iter().flatten().map(|instrument| instrument.offset + INSTRUMENT_SIZE).filter(|&end| end <= first).max().unwrap_or(0);
+    let start = ((floor + 3) & !3..first).step_by(4).find(|&at| chain_end(bytes, at, first) == first).unwrap_or(first);
+    let mut out = Vec::new();
+    let mut at = start;
+    while at < limit {
+        let Some(found) = playable(bytes, at) else { break };
+        out.push(found);
+        at = next_sample(&found);
+    }
+    // a played sample off the chain still belongs to the block
+    let chained: BTreeSet<usize> = out.iter().map(|found| found.offset).collect();
+    out.extend(played.iter().filter(|offset| !chained.contains(offset)).filter_map(|&offset| playable(bytes, offset)));
+    out
+}
+
 /// Returns the blocks of SDFD sound data.
 pub fn blocks(data: &[u8]) -> Result<Vec<Block>, Error> {
     if data.get(..MAGIC.len()) != Some(&MAGIC[..]) {
@@ -171,7 +230,7 @@ fn block(bytes: &[u8], index: usize, offset: usize) -> Result<Block, Error> {
         }
         let tracks = u32_at(bytes, start)? as usize;
         let tracks = (0..tracks).map(|k| u32_at(bytes, start + 4 + 4 * k).map(|at| at as usize)).collect::<Result<Vec<_>, _>>()?;
-        sounds.push(Sound { id: slot as u32 + 1, player: info & 0xF, volume: (info >> 4) & 0x7F, priority: (info >> 11) & 7, tracks });
+        sounds.push(Sound { id: slot as u32 + 1, player: info & 0xF, volume: (info >> 4) & 0x7F, priority: (info >> 11) & 7, start, tracks });
     }
     // the bank table runs up to the kit table, each bank up to the next known structure
     let bank_starts: Vec<usize> =
@@ -311,7 +370,7 @@ mod tests {
         ] {
             bytes[at..at + 2].copy_from_slice(&word.to_le_bytes());
         }
-        let sound = Sound { id: 1, player: 0, volume: 127, priority: 0, tracks: vec![0] };
+        let sound = Sound { id: 1, player: 0, volume: 127, priority: 0, start: 0, tracks: vec![0] };
         (Block { index: 0, offset: 0, size: bytes.len(), sounds: vec![sound], banks: Vec::new() }, bytes)
     }
 
@@ -321,6 +380,41 @@ mod tests {
         let reached = reach(&block, &bytes, &block.sounds[0]);
         assert_eq!(reached.programs.into_iter().collect::<Vec<_>>(), vec![(0x41, 5)]);
         assert!(reached.branches);
+    }
+
+    /// Writes a sample header at offset: format, repeat mode, timer and the words before and in the loop.
+    fn put_sample(bytes: &mut [u8], at: usize, format: u8, repeat: u8, before: u16, inside: u16) {
+        bytes[at + 1] = format << 5 | repeat << 3;
+        bytes[at + 4..at + 6].copy_from_slice(&761u16.to_le_bytes());
+        bytes[at + 6..at + 8].copy_from_slice(&before.to_le_bytes());
+        bytes[at + 8..at + 10].copy_from_slice(&inside.to_le_bytes());
+    }
+
+    #[test]
+    fn the_pool_holds_every_stored_sample_up_to_the_sounds() {
+        // a sample no instrument plays before the played one, one after it, then the first sound record
+        let mut bytes = vec![0u8; 0x60];
+        put_sample(&mut bytes, 0x20, 2, 2, 0, 1);
+        put_sample(&mut bytes, 0x30, 1, 1, 1, 1);
+        put_sample(&mut bytes, 0x44, 0, 2, 0, 1);
+        put_sample(&mut bytes, 0x54, 0, 2, 0, 1);
+        let instrument = Instrument { offset: 0x10, sample: 0x30, kind: KIND_SAMPLE, root: 60 };
+        let sound = Sound { id: 1, player: 0, volume: 127, priority: 0, start: 0x54, tracks: vec![0x5C] };
+        let block = Block { index: 0, offset: 0, size: bytes.len(), sounds: vec![sound], banks: vec![vec![instrument]] };
+        let offsets: Vec<usize> = sample_pool(&block, &bytes).iter().map(|found| found.offset).collect();
+        assert_eq!(offsets, vec![0x20, 0x30, 0x44]);
+    }
+
+    #[test]
+    fn a_header_the_hardware_cannot_play_ends_the_pool() {
+        let mut bytes = vec![0u8; 0x60];
+        put_sample(&mut bytes, 0x30, 1, 1, 1, 1);
+        // repeat mode 3 is not a sample mode
+        put_sample(&mut bytes, 0x44, 0, 3, 0, 1);
+        let instrument = Instrument { offset: 0x10, sample: 0x30, kind: KIND_SAMPLE, root: 60 };
+        let block = Block { index: 0, offset: 0, size: bytes.len(), sounds: Vec::new(), banks: vec![vec![instrument]] };
+        let offsets: Vec<usize> = sample_pool(&block, &bytes).iter().map(|found| found.offset).collect();
+        assert_eq!(offsets, vec![0x30]);
     }
 
     #[test]

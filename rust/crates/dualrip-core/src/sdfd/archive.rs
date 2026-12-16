@@ -1,6 +1,6 @@
 //! The SDFD archive of a ROM: sounds by kind and block, the variants the game's state gives them, and their rendering by the game's driver.
 
-use super::{blocks, program_signature, reach, sample, Block, Sound, LEVEL_BANKS};
+use super::{blocks, program_signature, reach, sample, Block, Sample, Sound, KIND_SAMPLE, LEVEL_BANKS};
 use crate::channels::Channels;
 use crate::dse::Error;
 use crate::lle::sdfd::{DriverMap, Rendered, SdfdDriver};
@@ -221,6 +221,26 @@ impl SdfdArchive {
         }
         driver.play(sound.block, sound.id).map_err(text)?;
         driver.render(rate, view).map_err(text)
+    }
+
+    /// Returns every sample a block stores, in storage order, each with the banks of the block whose instruments play it.
+    pub fn samples(&self, block: usize) -> Vec<(Sample, Vec<usize>)> {
+        let Some(found) = self.blocks.iter().find(|candidate| candidate.index == block) else { return Vec::new() };
+        crate::sdfd::sample_pool(found, found.bytes(&self.data))
+            .into_iter()
+            .map(|stored| {
+                let banks = found
+                    .banks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, instruments)| {
+                        instruments.iter().any(|instrument| instrument.kind == KIND_SAMPLE && instrument.sample == stored.offset)
+                    })
+                    .map(|(bank, _)| bank)
+                    .collect();
+                (stored, banks)
+            })
+            .collect()
     }
 
     /// Returns the samples of one sample of a block as 16-bit values, with its rate and loop start, None when it cannot be read.

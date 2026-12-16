@@ -28,7 +28,7 @@ use crate::ctr::csar::{cgrp_entries, Csar, FileEntry};
 use crate::ctr::sound::Contents;
 use crate::lle::cpu::CpuError;
 
-pub use render::{CtrLleRenderer, Learned, RATE};
+pub use render::{CtrLleRenderer, Learn, Learned, RATE};
 
 impl From<CpuError> for String {
     fn from(e: CpuError) -> String {
@@ -75,7 +75,7 @@ impl CtrProgram {
         groups: &HashMap<usize, Vec<u8>>,
         files: &[player::SoundFile],
         hold_seconds: f64,
-        learn: bool,
+        learn: Learn,
         forced: Vec<crate::choices::Forced>,
         view: Option<crate::channels::Channels>,
     ) -> Result<(Rendered, Option<crate::channels::Recorded>), String> {

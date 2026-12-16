@@ -66,6 +66,22 @@ impl SdatFile {
         self.inner.program.is_some()
     }
 
+    /// Returns the mixes the game's code makes of a standalone sequence by muting tracks, each a mask of the muted tracks.
+    fn track_mixes(&self, sid: usize) -> Vec<u16> {
+        dualrip_core::export::sequence_mixes(&self.inner, sid).to_vec()
+    }
+
+    /// Returns the numbers of the tracks of a sequence starting at offset start of blob that play a note bank bank_id can sound, in order.
+    fn entry_tracks(&self, blob: &[u8], start: usize, bank_id: usize) -> Vec<u16> {
+        dualrip_core::export::entry_tracks(&self.inner, blob, start, bank_id).into_iter().map(u16::from).collect()
+    }
+
+    /// Masks of muted tracks found in the game's code, tied to a sequence or not.
+    #[getter]
+    fn track_presets(&self) -> Vec<u16> {
+        self.inner.program.as_ref().map(|program| program.mixes.presets.clone()).unwrap_or_default()
+    }
+
     #[getter]
     fn num_banks(&self) -> usize {
         self.inner.num_banks()
@@ -327,6 +343,14 @@ fn sequence_variants(blob: &[u8], entry: &SeqEntry) -> Vec<String> {
     (0..found.variants.len()).map(|k| found.label(k)).collect()
 }
 
+/// Returns the numbers of the tracks that play a note in the sequence starting at offset start, a 3DS sequence when ctr is set, without its bank.
+#[pyfunction]
+#[pyo3(signature = (blob, start, ctr=false))]
+fn sequence_tracks(blob: &[u8], start: usize, ctr: bool) -> Vec<u16> {
+    let format = if ctr { dualrip_core::choices::Format::Cseq } else { dualrip_core::choices::Format::Sseq };
+    dualrip_core::choices::sequence_tracks(format, blob, start, &|_, _| true).into_iter().map(u16::from).collect()
+}
+
 /// Registers the SDAT classes and functions on the module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SdatFile>()?;
@@ -338,5 +362,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(find_sdats_in_rom, m)?)?;
     m.add_function(wrap_pyfunction!(parse_bank_map, m)?)?;
     m.add_function(wrap_pyfunction!(sequence_variants, m)?)?;
+    m.add_function(wrap_pyfunction!(sequence_tracks, m)?)?;
     Ok(())
 }

@@ -10,7 +10,7 @@ use pyo3::types::PyDict;
 
 use dualrip_core::channels::{Channels, Unit};
 use dualrip_core::convert::AudioFormat;
-use dualrip_core::ctr::archive::StreamMode;
+use dualrip_core::ctr::archive::{CtrArchive as CoreCtrArchive, StreamMode};
 use dualrip_core::export::{self, RenderResult as CoreResult, Summary};
 
 use crate::ctr::{CtrArchive, CtrSound};
@@ -324,6 +324,218 @@ fn render_sdfd_sample(
     result(py, res)
 }
 
+/// One wave as its archive stores it: where it lies, how it is encoded and which banks play it.
+#[pyclass(module = "dualrip._core", get_all, frozen)]
+pub struct StoredWave {
+    /// Position of the wave in its archive.
+    pub index: usize,
+    /// Offset of the wave's header in its archive.
+    pub offset: usize,
+    /// Encoding of the stored samples: PCM8, PCM16, IMA-ADPCM or DSP-ADPCM.
+    pub encoding: String,
+    /// Channels the wave stores.
+    pub channels: usize,
+    /// Sample rate in Hz.
+    pub rate: u32,
+    /// Frames of the wave.
+    pub frames: usize,
+    /// Loop start in frames, None for a wave played once.
+    pub loop_start: Option<usize>,
+    /// Banks whose instruments play the wave, empty when none does.
+    pub banks: Vec<usize>,
+    /// Sounds that play the wave themselves, by sound index, empty when none does.
+    pub sounds: Vec<usize>,
+}
+
+impl From<export::StoredWave> for StoredWave {
+    fn from(wave: export::StoredWave) -> StoredWave {
+        StoredWave {
+            index: wave.index,
+            offset: wave.offset,
+            encoding: wave.encoding.to_string(),
+            channels: wave.channels,
+            rate: wave.rate,
+            frames: wave.frames,
+            loop_start: wave.loop_start,
+            banks: wave.banks,
+            sounds: wave.sounds,
+        }
+    }
+}
+
+/// Returns every wave of an SDAT wave archive as the archive stores it.
+#[pyfunction]
+fn sdat_waves(py: Python<'_>, sdat: &SdatFile, war: usize) -> Vec<StoredWave> {
+    py.detach(|| export::sdat_waves(&sdat.inner, war)).into_iter().map(StoredWave::from).collect()
+}
+
+/// Returns every sample an SDFD block stores, those no instrument plays included.
+#[pyfunction]
+fn sdfd_waves(py: Python<'_>, archive: &SdfdArchive, block: usize) -> Vec<StoredWave> {
+    py.detach(|| export::sdfd_waves(&archive.inner, block)).into_iter().map(StoredWave::from).collect()
+}
+
+/// Decodes one wave of an SDAT wave archive at its own rate, as stored.
+#[pyfunction]
+#[pyo3(signature = (sdat, war, wave, keep_audio=true, channels=None))]
+fn render_sdat_wave(
+    py: Python<'_>,
+    sdat: &SdatFile,
+    war: usize,
+    wave: usize,
+    keep_audio: bool,
+    channels: Option<(String, Vec<bool>)>,
+) -> PyResult<RenderResult> {
+    let muted = muted_of(&channels);
+    let (res, _pcm) = py.detach(|| export::render_sdat_wave(&sdat.inner, war, wave, keep_audio, muted.as_deref()));
+    result(py, res)
+}
+
+/// Exports the waves of one SDAT wave archive as stored, all of them or only the positions given.
+#[pyfunction]
+#[pyo3(signature = (sdat, war, out_root, format="wav", only=None, progress=None, should_cancel=None))]
+#[allow(clippy::too_many_arguments)]
+fn rip_wave_archive(
+    py: Python<'_>,
+    sdat: &SdatFile,
+    war: usize,
+    out_root: PathBuf,
+    format: &str,
+    only: Option<BTreeSet<usize>>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    let format = audio_format(format)?;
+    run_batch(py, progress, should_cancel, |report, cancel| {
+        export::rip_wave_archive(&sdat.inner, war, only.as_deref(), &out_root, format, report, cancel)
+    })
+}
+
+/// Exports the samples one SDFD block stores, all of them or only the positions given.
+#[pyfunction]
+#[pyo3(signature = (archive, block, out_root, format="wav", only=None, progress=None, should_cancel=None))]
+#[allow(clippy::too_many_arguments)]
+fn rip_sdfd_samples(
+    py: Python<'_>,
+    archive: &SdfdArchive,
+    block: usize,
+    out_root: PathBuf,
+    format: &str,
+    only: Option<BTreeSet<usize>>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    let format = audio_format(format)?;
+    run_batch(py, progress, should_cancel, |report, cancel| {
+        export::rip_sdfd_samples(&archive.inner, block, only.as_deref(), &out_root, format, report, cancel)
+    })
+}
+
+/// Returns every wave of a 3DS wave archive as the archive stores it.
+#[pyfunction]
+fn ctr_waves(py: Python<'_>, archive: &CtrArchive, war: usize) -> Vec<StoredWave> {
+    let guard = archive.read_lock(py);
+    let inner: &CoreCtrArchive = &guard;
+    py.detach(|| export::ctr_waves(inner, war)).into_iter().map(StoredWave::from).collect()
+}
+
+/// Decodes one wave of a 3DS wave archive at its own rate, its channels as stored.
+#[pyfunction]
+#[pyo3(signature = (archive, war, wave, keep_audio=true, channels=None))]
+fn render_ctr_wave(
+    py: Python<'_>,
+    archive: &CtrArchive,
+    war: usize,
+    wave: usize,
+    keep_audio: bool,
+    channels: Option<(String, Vec<bool>)>,
+) -> PyResult<RenderResult> {
+    let muted = muted_of(&channels);
+    let guard = archive.read_lock(py);
+    let inner: &CoreCtrArchive = &guard;
+    let (res, _pcm) = py.detach(|| export::render_ctr_wave(inner, war, wave, keep_audio, muted.as_deref()));
+    result(py, res)
+}
+
+/// Exports the waves of one 3DS wave archive as stored, all of them or only the positions given.
+#[pyfunction]
+#[pyo3(signature = (archive, war, out_root, format="wav", only=None, progress=None, should_cancel=None))]
+#[allow(clippy::too_many_arguments)]
+fn rip_ctr_war(
+    py: Python<'_>,
+    archive: &CtrArchive,
+    war: usize,
+    out_root: PathBuf,
+    format: &str,
+    only: Option<BTreeSet<usize>>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    let format = audio_format(format)?;
+    let mut callbacks = Callbacks::new(progress, should_cancel);
+    let summary = archive.with_render(py, |inner| {
+        let shared = std::cell::RefCell::new(&mut callbacks);
+        let mut report = |done: usize, total: usize, res: &CoreResult| shared.borrow_mut().report(done, total, res);
+        let mut cancel = || shared.borrow_mut().cancelled();
+        export::rip_ctr_war(inner, war, only.as_deref(), &out_root, format, &mut report, &mut cancel)
+    });
+    callbacks.finish(py, summary)
+}
+
+/// Returns the index of a DSE bank from its member key.
+fn dse_bank(archive: &DseArchive, key: &str) -> PyResult<usize> {
+    archive.inner.bank_keys.iter().position(|bank| bank == key).ok_or_else(|| PyValueError::new_err(format!("no bank {key:?}")))
+}
+
+/// Returns every sample of a DSE sample bank as the bank stores it, by sample id.
+#[pyfunction]
+fn dse_waves(py: Python<'_>, archive: &DseArchive, bank: &str) -> PyResult<Vec<StoredWave>> {
+    let bank = dse_bank(archive, bank)?;
+    Ok(py.detach(|| export::dse_waves(&archive.inner, bank)).into_iter().map(StoredWave::from).collect())
+}
+
+/// Decodes one sample of a DSE sample bank at its own rate, as stored.
+#[pyfunction]
+#[pyo3(signature = (archive, bank, sample, keep_audio=true, channels=None))]
+fn render_dse_wave(
+    py: Python<'_>,
+    archive: &DseArchive,
+    bank: &str,
+    sample: usize,
+    keep_audio: bool,
+    channels: Option<(String, Vec<bool>)>,
+) -> PyResult<RenderResult> {
+    let bank = dse_bank(archive, bank)?;
+    let muted = muted_of(&channels);
+    let (res, _pcm) = py.detach(|| export::render_dse_wave(&archive.inner, bank, sample, keep_audio, muted.as_deref()));
+    result(py, res)
+}
+
+/// Exports the samples of one DSE sample bank as stored, all of them or only the sample ids given.
+#[pyfunction]
+#[pyo3(signature = (archive, bank, out_root, format="wav", only=None, progress=None, should_cancel=None))]
+#[allow(clippy::too_many_arguments)]
+fn rip_dse_samples(
+    py: Python<'_>,
+    archive: &DseArchive,
+    bank: &str,
+    out_root: PathBuf,
+    format: &str,
+    only: Option<BTreeSet<usize>>,
+    progress: Option<Py<PyAny>>,
+    should_cancel: Option<Py<PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let bank = dse_bank(archive, bank)?;
+    let only: Option<Vec<usize>> = only.map(|set| set.into_iter().collect());
+    let format = audio_format(format)?;
+    run_batch(py, progress, should_cancel, |report, cancel| {
+        export::rip_dse_samples(&archive.inner, bank, only.as_deref(), &out_root, format, report, cancel)
+    })
+}
+
 /// Exports the given standalone sequences to the SSEQ folder.
 #[pyfunction]
 #[pyo3(signature = (sdat, seq_ids, out_root, format="wav", rate=44100.0, override_map=None, progress=None, should_cancel=None))]
@@ -528,6 +740,18 @@ fn write_sound(path: PathBuf, audio: Vec<[i16; 2]>, rate: u32, loop_start: Optio
 /// Registers the export classes and functions on the module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RenderResult>()?;
+    m.add_class::<StoredWave>()?;
+    m.add_function(wrap_pyfunction!(sdat_waves, m)?)?;
+    m.add_function(wrap_pyfunction!(sdfd_waves, m)?)?;
+    m.add_function(wrap_pyfunction!(render_sdat_wave, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_wave_archive, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_sdfd_samples, m)?)?;
+    m.add_function(wrap_pyfunction!(ctr_waves, m)?)?;
+    m.add_function(wrap_pyfunction!(render_ctr_wave, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_ctr_war, m)?)?;
+    m.add_function(wrap_pyfunction!(dse_waves, m)?)?;
+    m.add_function(wrap_pyfunction!(render_dse_wave, m)?)?;
+    m.add_function(wrap_pyfunction!(rip_dse_samples, m)?)?;
     m.add_function(wrap_pyfunction!(render_one, m)?)?;
     m.add_function(wrap_pyfunction!(render_strm_one, m)?)?;
     m.add_function(wrap_pyfunction!(render_ctr_one, m)?)?;

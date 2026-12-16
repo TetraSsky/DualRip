@@ -114,6 +114,19 @@ fn load_boot9(path: &Path) -> Result<Boot9, OpenError> {
     Boot9::parse(&dump).map_err(|message| OpenError::Boot9 { path: path.to_path_buf(), message })
 }
 
+/// Returns the sound driver of a NDS ROM, with the track mixes of the sequences only one of its SDAT files holds.
+fn rom_program(image: &[u8], rom: &Rom<'_>) -> Option<Arc<SoundProgram>> {
+    let mut program = SoundProgram::from_rom(image)?;
+    if !program.mixes.sequences.is_empty() {
+        let archives: Vec<Sdat> =
+            (0..rom.len()).map(|k| rom.file(k)).filter(|data| data.starts_with(b"SDAT")).filter_map(|data| Sdat::parse(data).ok()).collect();
+        let holders = |q: u32| archives.iter().filter(|a| a.sequences.get(q as usize).is_some_and(|s| s.file_id.is_some())).count();
+        // the code names a sequence by its number in the archive it plays from, certain only when one archive has it
+        program.mixes.sequences.retain(|&q, _| holders(q) == 1);
+    }
+    Some(Arc::new(program))
+}
+
 /// Returns the SDAT files of a NDS ROM with their header counts, the first one carrying the ROM's sound driver.
 pub fn find_sdats_in_rom(path: &Path) -> Result<Vec<RomSdat>, OpenError> {
     let image = read(path)?;
@@ -127,7 +140,7 @@ pub fn find_sdats_in_rom(path: &Path) -> Result<Vec<RomSdat>, OpenError> {
         }
         let sdat = Sdat::parse(data).map_err(OpenError::Format)?;
         if found.is_empty() {
-            program = SoundProgram::from_rom(&image).map(Arc::new);
+            program = rom_program(&image, &rom);
         }
         found.push(RomSdat {
             index,
@@ -161,7 +174,7 @@ pub fn open_rom_sdat(path: &Path, index: usize) -> Result<Sdat, OpenError> {
         return Err(OpenError::Format(Error::NotSdat));
     }
     let mut sdat = Sdat::parse(data).map_err(OpenError::Format)?;
-    sdat.program = SoundProgram::from_rom(&image).map(Arc::new);
+    sdat.program = rom_program(&image, &rom);
     Ok(sdat)
 }
 

@@ -863,6 +863,114 @@ fn replayed_draws(insns: &BTreeMap<usize, Insn>) -> HashSet<usize> {
     out
 }
 
+/// Returns the offsets of the commands one track reaches from entry, its jumps and calls followed and the tracks it opens left out.
+fn track_code(format: Format, blob: &[u8], entry: usize) -> Vec<usize> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut conditional = HashSet::new();
+    let mut todo = vec![entry];
+    while let Some(at) = todo.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        let Some(insn) = format.decode(blob, at) else { continue };
+        match insn.op {
+            Op::Jump(target) | Op::Call(target) => todo.push(target),
+            Op::If => {
+                conditional.insert(insn.next);
+            }
+            _ => {}
+        }
+        if !matches!(insn.op, Op::Jump(_) | Op::Ret | Op::Fin) || conditional.contains(&at) {
+            todo.push(insn.next);
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// Returns the numbers of the tracks that play a note in the sequence starting at offset start of blob, the first track being 0.
+///
+/// A track counts when one of its notes, its jumps and calls followed, can sound: sounds tells whether a program sounds a key, the program a note
+/// plays with being followed from 0 along each path, and a note whose program or key comes from a variable always counting. The tracks a first
+/// allocation command leaves out never play.
+pub fn sequence_tracks(format: Format, blob: &[u8], start: usize, sounds: &dyn Fn(i32, i32) -> bool) -> Vec<u8> {
+    let allocated = (blob.get(start) == Some(&0xFE)).then(|| format.s16(blob, start + 1) as u16);
+    let program_at = |at: usize| -> i32 {
+        match format {
+            Format::Sseq => crate::sdat::sequencer::read_vl(blob, at + 1).0 as i32,
+            Format::Cseq => crate::ctr::cprims::read_vl(blob, at + 1).0,
+        }
+    };
+    // the programs a stretch of code can leave set, None for one taken from a variable
+    let programs_in = |code: &[usize]| -> Vec<Option<i32>> {
+        code.iter()
+            .filter_map(|&at| match format.decode(blob, at).map(|insn| insn.op) {
+                Some(Op::DrawProgram { .. } | Op::Uses(_, true)) => Some(None),
+                _ => (blob.get(at) == Some(&0x81)).then(|| Some(program_at(at))),
+            })
+            .collect()
+    };
+    let mut playing = std::collections::BTreeSet::new();
+    let mut opened = HashSet::new();
+    let mut tracks = vec![(0u8, start)];
+    while let Some((track, entry)) = tracks.pop() {
+        if !opened.insert((track, entry)) {
+            continue;
+        }
+        // any transposition the track sets may apply to any of its notes
+        let mut transposes = vec![0];
+        transposes.extend(
+            track_code(format, blob, entry)
+                .into_iter()
+                .filter(|&at| blob.get(at) == Some(&0xC3))
+                .map(|at| i32::from(blob.get(at + 1).copied().unwrap_or(0) as i8)),
+        );
+        let mut seen: HashSet<(usize, Option<i32>)> = HashSet::new();
+        let mut conditional = HashSet::new();
+        let mut todo = vec![(entry, Some(0))];
+        while let Some((at, program)) = todo.pop() {
+            if !seen.insert((at, program)) {
+                continue;
+            }
+            let Some(insn) = format.decode(blob, at) else { continue };
+            let mut after = program;
+            match insn.op {
+                Op::Plays(source) => {
+                    let key = (source.is_none() && blob[at] < 0x80).then(|| i32::from(blob[at]));
+                    let heard = match (program, key) {
+                        (Some(program), Some(key)) => transposes.iter().any(|t| sounds(program, key + t)),
+                        _ => true,
+                    };
+                    if heard {
+                        playing.insert(track);
+                    }
+                }
+                // the track number follows the opcode in both formats
+                Op::Open(target) => tracks.extend(blob.get(at + 1).map(|&number| (number, target))),
+                Op::Jump(target) => todo.push((target, program)),
+                Op::Call(target) => {
+                    todo.push((target, program));
+                    // after the call, any program the subroutine sets
+                    todo.extend(programs_in(&track_code(format, blob, target)).into_iter().map(|set| (insn.next, set)));
+                }
+                Op::DrawProgram { .. } | Op::Uses(_, true) => after = None,
+                Op::If => {
+                    conditional.insert(insn.next);
+                }
+                _ if blob[at] == 0x81 => after = Some(program_at(at)),
+                _ => {}
+            }
+            if conditional.contains(&at) {
+                // a conditional command may not run
+                todo.push((insn.next, program));
+            }
+            if !matches!(insn.op, Op::Jump(_) | Op::Ret | Op::Fin) || conditional.contains(&at) {
+                todo.push((insn.next, after));
+            }
+        }
+    }
+    playing.into_iter().filter(|&n| n < 16 && allocated.is_none_or(|mask| n == 0 || mask >> n & 1 != 0)).collect()
+}
+
 /// Returns the random choices of the sequence starting at offset start of blob.
 pub fn choices(format: Format, blob: &[u8], start: usize) -> Choices {
     let insns = reachable(format, blob, start);
@@ -921,6 +1029,23 @@ pub fn choices(format: Format, blob: &[u8], start: usize) -> Choices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracks_are_those_that_play() {
+        // allocate 0, 1 and 3, open 1 and 3 and 5, track 1 only waits, tracks 3 and 5 play a note
+        let mut blob = vec![0xFE, 0x0B, 0x00];
+        blob.extend([0x93, 1, 0, 0, 0, 0x93, 3, 0, 0, 0, 0x93, 5, 0, 0, 0, 0xFF]);
+        let one = blob.len();
+        blob.extend([0x80, 0x10, 0xFF]);
+        let three = blob.len();
+        blob.extend([0x3C, 0x7F, 0x10, 0xFF]);
+        for (k, at) in [(5, one), (10, three), (15, three)] {
+            blob[k..k + 3].copy_from_slice(&(at as u32).to_le_bytes()[..3]);
+        }
+        assert_eq!(sequence_tracks(Format::Sseq, &blob, 0, &|_, _| true), vec![3]);
+        // a program the bank leaves empty plays nothing
+        assert_eq!(sequence_tracks(Format::Sseq, &blob, 0, &|program, _| program != 0), Vec::<u8>::new());
+    }
 
     /// A 3DS voice: draw v0 in 0..1, redraw when it equals the last pick, then one note per value.
     fn voice() -> Vec<u8> {

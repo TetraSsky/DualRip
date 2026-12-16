@@ -16,7 +16,7 @@ use dualrip_core::sdat::Sdat;
 /// The usage block of the argument parser, printed on errors.
 const USAGE: &str = concat!(
     "usage: DualRip-cli [-h] --file FILE [--archive-index N] [--archive ARCHIVE]\n",
-    "    [--sequence N [N ...]] [--stream N [N ...]] [--folder NAME [NAME ...]]\n",
+    "    [--sequence N [N ...]] [--stream N [N ...]] [--samples] [--folder NAME [NAME ...]]\n",
     "    [--list] [--out OUT] [--rate RATE] [--only [ONLY ...]] [--bank-map BANK_MAP]\n",
     "    [--group NAME] [--group-all] [--stream-mode {multiple,single,both}]\n",
     "    [--layer N [N ...]] [--format {wav,lwav,bcwav,strm}] [--boot9 PATH] [--version]",
@@ -40,6 +40,8 @@ options:
         NDS: SSEQ indices, or \"all\" (music). Extracts music into an SSEQ/ subfolder
     --stream N [N ...]
         NDS: STRM indices, or \"all\" (streamed audio). Extracts into a STRM/ subfolder at each stream native rate
+    --samples
+        Every wave as its archive stores it, before pitch, volume and envelope, one WAV each with its channels and its loop: the waves of each SDAT wave archive into SWAR/, the samples of each SDFD block into SAMPLES/, the samples of each DSE sample bank into SWDL/, the waves of each 3DS wave archive into CWAR/, those nothing plays included
     --folder NAME [NAME ...]
         3DS: CSAR folder name(s) (see --list), or \"all\" (default)
     --list
@@ -113,6 +115,7 @@ const SPECS: &[Spec] = &[
     spec("--archive", Values::Single, false),
     spec("--sequence", Values::Several, false),
     spec("--stream", Values::Several, false),
+    spec("--samples", Values::Switch, false),
     spec("--folder", Values::Several, false),
     spec("--list", Values::Switch, false),
     spec("--out", Values::Single, false),
@@ -190,6 +193,7 @@ struct Args {
     only: Vec<i64>,
     sequence: Option<Vec<String>>,
     stream: Option<Vec<String>>,
+    samples: bool,
     archive: Option<String>,
     folder: Option<Vec<String>>,
     bank_map: String,
@@ -212,6 +216,7 @@ impl Default for Args {
             only: Vec::new(),
             sequence: None,
             stream: None,
+            samples: false,
             archive: None,
             folder: None,
             bank_map: String::new(),
@@ -289,6 +294,7 @@ fn parse_args(raw: &[String]) -> Result<Args, Stop> {
             "--version" => return Err(Stop::Print(format!("DualRip {}\n", version()))),
             "--list" => args.list = true,
             "--group-all" => args.group_all = true,
+            "--samples" => args.samples = true,
             "--file" => args.file = values.first().map(PathBuf::from),
             "--out" => args.out = values.first().map(PathBuf::from),
             "--boot9" => args.boot9 = values.first().map(PathBuf::from),
@@ -540,6 +546,11 @@ fn run_sdat(args: &Args, archive: Sdat, from_rom: bool) -> ExitCode {
         if streams > 0 {
             println!("STRM (streams): {streams} sounds");
         }
+        let wars = archive.wave_archive_list();
+        if !wars.is_empty() {
+            let waves: usize = wars.iter().map(|(_, _, count)| count).sum();
+            println!("SWAR (raw samples, --samples): {} wave archives, {waves} waves", wars.len());
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -557,7 +568,7 @@ fn run_sdat(args: &Args, archive: Sdat, from_rom: bool) -> ExitCode {
     let all_streams: Vec<usize> = (0..archive.streams.len()).filter(|&index| archive.streams[index].file_id.is_some()).collect();
 
     let mut archive_sel = args.archive.clone();
-    if archive_sel.is_none() && args.sequence.is_none() && args.stream.is_none() {
+    if archive_sel.is_none() && args.sequence.is_none() && args.stream.is_none() && !args.samples {
         archive_sel = Some("all".to_string());
     }
     let arc_ids: Vec<i64> = match archive_sel.as_deref() {
@@ -645,6 +656,19 @@ fn run_sdat(args: &Args, archive: Sdat, from_rom: bool) -> ExitCode {
         };
         print_counts(&summary.counts);
     }
+
+    if args.samples {
+        for (war, name, count) in archive.wave_archive_list() {
+            println!("=== SWAR {war:03} {name} (raw samples): {count} waves");
+            match export::rip_wave_archive(&archive, war, None, &out, audio_format(args), &mut |_, _, res| print_progress(res), &mut || false) {
+                Ok(summary) => print_counts(&summary.counts),
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -670,10 +694,13 @@ fn run_sdfd(args: &Args, path: &Path) -> ExitCode {
         for (name, members) in &folders {
             println!("{name}  ({} sounds)", members.len());
         }
+        let waves: usize = archive.blocks.iter().map(|block| archive.samples(block.index).len()).sum();
+        println!("SAMPLES (raw samples, --samples): {waves} samples in {} blocks", archive.blocks.len());
         return ExitCode::SUCCESS;
     }
     let present: Vec<&str> = folders.iter().map(|(name, _)| name.as_str()).collect();
     let selected: Vec<&str> = match &args.folder {
+        None if args.samples => Vec::new(),
         None => present.clone(),
         Some(list) if list.len() == 1 && list[0] == "all" => present.clone(),
         Some(list) => {
@@ -709,6 +736,22 @@ fn run_sdfd(args: &Args, path: &Path) -> ExitCode {
             }
         };
         print_counts(&summary.counts);
+    }
+    if args.samples {
+        for block in archive.blocks.iter().map(|block| block.index) {
+            let count = archive.samples(block).len();
+            if count == 0 {
+                continue;
+            }
+            println!("=== SAMPLES/{block:03} (raw samples): {count} samples");
+            match export::rip_sdfd_samples(&archive, block, None, &out, audio_format(args), &mut |_, _, res| print_progress(res), &mut || false) {
+                Ok(summary) => print_counts(&summary.counts),
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
     }
     ExitCode::SUCCESS
 }
@@ -791,10 +834,14 @@ fn run_dse(args: &Args, path: &Path) -> ExitCode {
         if archive.unresolved > 0 {
             println!("({} unresolved)", archive.unresolved);
         }
+        let banks = archive.sample_banks();
+        let samples: usize = banks.iter().map(|(_, _, bank)| bank.samples.len()).sum();
+        println!("SWDL (raw samples, --samples): {} sample banks, {samples} samples", banks.len());
         return ExitCode::SUCCESS;
     }
     let present: Vec<&str> = archive.folders().iter().map(|(name, _)| *name).collect();
     let selected_folders: Vec<&str> = match &args.folder {
+        None if args.samples => Vec::new(),
         None => present.clone(),
         Some(list) if list.len() == 1 && list[0] == "all" => present.clone(),
         Some(list) => {
@@ -838,6 +885,18 @@ fn run_dse(args: &Args, path: &Path) -> ExitCode {
             }
         };
         print_counts(&summary.counts);
+    }
+    if args.samples {
+        for (bank, stored) in archive.banks.iter().enumerate().filter(|(_, stored)| stored.is_sample_bank && !stored.samples.is_empty()) {
+            println!("=== SWDL {} (raw samples): {} samples", archive.bank_display[bank], stored.samples.len());
+            match export::rip_dse_samples(&archive, bank, None, &out, audio_format(args), &mut |_, _, res| print_progress(res), &mut || false) {
+                Ok(summary) => print_counts(&summary.counts),
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
     }
     ExitCode::SUCCESS
 }
@@ -931,11 +990,16 @@ fn work_ctr(args: &Args, archive: &mut CtrArchive) -> ExitCode {
         for folder in &archive.folders {
             println!("{}  ({} sounds)", folder.key, folder.sounds.len());
         }
+        if !archive.wars.is_empty() {
+            let waves: usize = (0..archive.wars.len()).filter_map(|war| archive.war_wave_count(war).ok()).sum();
+            println!("CWAR (raw samples, --samples): {} wave archives, {waves} waves", archive.wars.len());
+        }
         return ExitCode::SUCCESS;
     }
 
     let all: Vec<String> = archive.folders.iter().map(|folder| folder.key.clone()).collect();
     let selected: Vec<String> = match &args.folder {
+        None if args.samples => Vec::new(),
         None => all.clone(),
         Some(list) if list.len() == 1 && list[0] == "all" => all.clone(),
         Some(list) => {
@@ -1012,6 +1076,22 @@ fn work_ctr(args: &Args, archive: &mut CtrArchive) -> ExitCode {
             println!("note: {note}");
         }
         print_counts(&summary.counts);
+    }
+    if args.samples {
+        for war in 0..archive.wars.len() {
+            let count = archive.war_wave_count(war).unwrap_or(0);
+            if count == 0 {
+                continue;
+            }
+            println!("=== CWAR WAR_{war:03} (raw samples): {count} waves");
+            match export::rip_ctr_war(archive, war, None, &out, audio_format(args), &mut |_, _, res| print_progress(res), &mut || false) {
+                Ok(summary) => print_counts(&summary.counts),
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
     }
     ExitCode::SUCCESS
 }

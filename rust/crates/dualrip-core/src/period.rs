@@ -155,6 +155,51 @@ impl Repetition {
     }
 }
 
+/// Commands a track reads after a note up to its jump back, when nothing but rests comes in between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestSpan {
+    /// Position of each rest and of the jump.
+    pub positions: Vec<usize>,
+    /// Ticks the rests wait in all.
+    pub ticks: i64,
+    /// Position the jump goes to.
+    pub target: usize,
+}
+
+/// Returns the rests and the jump a track reads from position at, or None when another command comes before the jump.
+pub fn rests_to_jump(mut byte: impl FnMut(usize) -> Option<u8>, at: usize, rest: u8, jump: u8, big_endian: bool) -> Option<RestSpan> {
+    let (mut positions, mut ticks, mut p) = (Vec::new(), 0i64, at);
+    loop {
+        let op = byte(p)?;
+        positions.push(p);
+        if op == jump {
+            let b = [byte(p + 1)?, byte(p + 2)?, byte(p + 3)?].map(usize::from);
+            let target = if big_endian { b[0] << 16 | b[1] << 8 | b[2] } else { b[0] | b[1] << 8 | b[2] << 16 };
+            return Some(RestSpan { positions, ticks, target });
+        }
+        if op != rest {
+            return None;
+        }
+        // the rest's length, seven bits per byte, high bit continues
+        p += 1;
+        let mut length = 0i64;
+        loop {
+            let b = byte(p)?;
+            p += 1;
+            length = (length << 7) | i64::from(b & 0x7F);
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        ticks += length;
+    }
+}
+
+/// True when a note of length ticks, zero or less for no end, still sounds once the rests before the jump are over.
+pub fn outlasts(length: i64, span: &RestSpan) -> bool {
+    length <= 0 || length > span.ticks
+}
+
 /// Loop passes of one track.
 #[derive(Clone, Debug, Default)]
 pub struct TrackPasses {
@@ -400,4 +445,31 @@ pub fn loop_end(
         return None;
     }
     Some(nearest(end, frame / 2.0).unwrap_or(end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rests_reach_the_jump_back() {
+        // rest 38208, jump to 0x0A, as a held note's track ends its pass
+        let blob = [0x80, 0x82, 0xAA, 0x40, 0x94, 0x0A, 0x00, 0x00];
+        let span = rests_to_jump(|p| blob.get(p).copied(), 0, 0x80, 0x94, false).unwrap();
+        assert_eq!(span, RestSpan { positions: vec![0, 4], ticks: 38208, target: 0x0A });
+        assert!(outlasts(38400, &span) && outlasts(-1, &span) && !outlasts(38208, &span));
+        // a jump right after the note waits no tick
+        let span = rests_to_jump(|p| blob.get(p).copied(), 4, 0x80, 0x94, false).unwrap();
+        assert_eq!((span.positions, span.ticks), (vec![4], 0));
+    }
+
+    #[test]
+    fn another_command_breaks_the_span() {
+        // rest 1, volume, jump
+        let blob = [0x80, 0x01, 0xC1, 0x7F, 0x94, 0x00, 0x00, 0x00];
+        assert_eq!(rests_to_jump(|p| blob.get(p).copied(), 0, 0x80, 0x94, false), None);
+        // a big-endian jump target, as the 3DS sequences store it
+        let blob = [0x80, 0x10, 0x89, 0x00, 0x01, 0x02];
+        assert_eq!(rests_to_jump(|p| blob.get(p).copied(), 0, 0x80, 0x89, true).map(|s| s.target), Some(0x0102));
+    }
 }

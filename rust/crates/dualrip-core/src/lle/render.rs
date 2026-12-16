@@ -9,7 +9,7 @@ use super::locate::Entry;
 use super::mixer::{Voice, Waves};
 use crate::channels::{Channels, Owner};
 use crate::choices::Forced;
-use crate::period::{digest, loop_end, Passes, Repetition};
+use crate::period::{digest, loop_end, outlasts, rests_to_jump, Passes, Repetition};
 use crate::sdat::cprims::SECONDS_PER_CLOCK;
 use crate::sdat::sequencer::{sequence_variables, Player};
 
@@ -33,6 +33,10 @@ const PLAYER_TEMPO_COUNTER: usize = 0x1C;
 const LFO_DEPTH: usize = 0x2A;
 /// Offset of the four LFO counter bytes of a voice.
 const LFO_COUNTERS: usize = 0x2E;
+/// Offset of a voice's sweep counter.
+const SWEEP_COUNTER: usize = 0x14;
+/// Offset of a voice's sweep pitch.
+const SWEEP_PITCH: usize = 0x32;
 /// Offset of the return and loop stack of a track.
 const TRACK_STACK: usize = 0x2C;
 /// Offset of the loop counters of a track.
@@ -88,6 +92,8 @@ pub struct TrackWatch {
     low_vars: Arc<HashSet<u32>>,
     /// Tick at which each voice's note started.
     born: [i64; 16],
+    /// Length in ticks each voice's note started with.
+    note_len: [i64; 16],
     /// Whether the exact loop is about to close.
     exact: bool,
     /// Whether the longest loop is decided.
@@ -106,6 +112,8 @@ pub struct TrackWatch {
     note_at: HashMap<u32, u32>,
     /// Track and read position of each voice's note.
     voice_note: [Option<(u32, u32)>; 16],
+    /// Voice of each track's last note.
+    note_voice: HashMap<u32, usize>,
     /// Tick and output sample where the lead's last pass began and ended.
     lead_end: Option<(i64, i64, i64, i64)>,
 }
@@ -218,12 +226,18 @@ impl Watch for TrackWatch {
             let (ch, off) = ((addr - self.voices_at) / VOICE_SIZE, (addr - self.voices_at) % VOICE_SIZE);
             if ch < 16 && off == 0x4C && size == 4 {
                 self.born[ch as usize] = tick;
+                self.note_len[ch as usize] = i64::MIN;
+            }
+            // the note-on clears the length, then sets it, in the tick the voice is handed over
+            if ch < 16 && off == VOICE_LENGTH as u32 && size == 4 && tick == self.born[ch as usize] {
+                self.note_len[ch as usize] = self.note_len[ch as usize].max(i64::from(value as i32));
             }
             if ch < 16 && off == 0x4C && size == 4 && value >= self.tracks_at && value < self.tracks_at + 32 * TRACK_SIZE {
                 // the note-on hands the voice to its track
                 let t = (value - self.tracks_at) / TRACK_SIZE;
                 let at = mem.r32(value + 0x28).unwrap_or(0);
                 self.note_at.insert(t, at);
+                self.note_voice.insert(t, ch as usize);
                 self.voice_note[ch as usize] = Some((t, at));
             }
             return;
@@ -315,6 +329,17 @@ impl Watch for TrackWatch {
         let Some(last) = self.trk.get(&t).map(|st| st.last.unwrap_or(0)) else { return value };
         let at = last.wrapping_sub(mem.r32(self.tracks_at + t * TRACK_SIZE + 0x24).unwrap_or(0));
         self.passes.draw(t, at, value, self.now)
+    }
+}
+
+/// Clears the counters of a voice's state that cannot change its sound.
+fn idle_counters(c: &mut [u8]) {
+    if c[LFO_DEPTH] == 0 {
+        c[LFO_COUNTERS..LFO_COUNTERS + 4].fill(0);
+    }
+    // the sweep counter runs to the note's length but only moves a pitch that sweeps
+    if c[SWEEP_PITCH..SWEEP_PITCH + 2] == [0, 0] {
+        c[SWEEP_COUNTER..SWEEP_COUNTER + 4].fill(0);
     }
 }
 
@@ -652,19 +677,20 @@ impl LleRenderer {
         let cur = self.tracks_at + t * TRACK_SIZE + 0x28;
         let Some(&at) = self.watch().note_at.get(&t) else { return false };
         let mem = &mut self.d.hw.mem;
-        if mem.r32(cur).unwrap_or(0) != at || mem.r8(at).unwrap_or(0) != 0x94 {
+        let now = mem.r32(cur).unwrap_or(0);
+        // 0x80 is the rest command, 0x94 the jump
+        let Some(span) = rests_to_jump(|p| mem.r8(p as u32).ok().map(|b| b as u8), at as usize, 0x80, 0x94, false) else { return false };
+        if !span.positions.contains(&(now as usize)) {
             return false;
         }
-        let voices_at = self.voices_at;
-        let sounding = (0..16u32).any(|ch| {
-            self.watch().voice_note[ch as usize] == Some((t, at)) && self.d.hw.mem.r8(voices_at + ch * VOICE_SIZE + 3).unwrap_or(0) & 1 != 0
-        });
-        if !sounding {
+        // the voice of the track's last note still plays it
+        let Some(&ch) = self.watch().note_voice.get(&t) else { return false };
+        let w = self.watch();
+        if w.voice_note[ch] != Some((t, at)) || !outlasts(w.note_len[ch], &span) {
             return false;
         }
-        let mem = &mut self.d.hw.mem;
-        let dest = mem.r32(at + 1).unwrap_or(0) & 0xFF_FFFF;
-        self.watch().trk.get(&t).is_some_and(|st| st.visited.contains_key(&dest))
+        let voice = self.voices_at + ch as u32 * VOICE_SIZE;
+        self.mem().r8(voice + 3).unwrap_or(0) & 1 != 0 && self.watch().trk.get(&t).is_some_and(|st| st.visited.contains_key(&(span.target as u32)))
     }
 
     // loop search on the hardware state
@@ -693,12 +719,9 @@ impl LleRenderer {
             state.extend(b);
         }
         let mut voices = mem.read(voices_at, 16 * VOICE_SIZE as usize).unwrap_or_default();
-        for ch in 0..16 {
-            let o = ch * VOICE_SIZE as usize;
-            voices[o + VOICE_LENGTH..o + VOICE_LENGTH + 4].fill(0);
-            if voices[o + LFO_DEPTH] == 0 {
-                voices[o + LFO_COUNTERS..o + LFO_COUNTERS + 4].fill(0);
-            }
+        for c in voices.chunks_mut(VOICE_SIZE as usize) {
+            c[VOICE_LENGTH..VOICE_LENGTH + 4].fill(0);
+            idle_counters(c);
         }
         state.extend(voices);
         state.extend(mem.read(SHARED + 0x20, 32).unwrap_or_default());
@@ -743,7 +766,8 @@ impl LleRenderer {
             if !frozen && self.mem().r32(a + VOICE_LENGTH as u32).unwrap_or(0) as i32 > 0 {
                 let note = self.watch().voice_note[ch];
                 let Some((t, at)) = note else { return false };
-                if self.watch().note_at.get(&t) != Some(&at) || !self.holds(t) {
+                let w = self.watch();
+                if w.note_at.get(&t) != Some(&at) || w.note_voice.get(&t) != Some(&ch) || !self.holds(t) {
                     return false;
                 }
             }
@@ -914,9 +938,7 @@ impl LleRenderer {
             if !sync_in_flags {
                 c[VOICE_SYNC + 1] = 0;
             }
-            if c[LFO_DEPTH] == 0 {
-                c[LFO_COUNTERS..LFO_COUNTERS + 4].fill(0);
-            }
+            idle_counters(&mut c);
             c[VOICE_NEXT..VOICE_NEXT + 4].fill(0);
             voices.push(c);
         }
@@ -1042,12 +1064,15 @@ impl LleRenderer {
         // mixed until a sound is heard, so the length pass knows a silent render
         let mix = self.recording && (produce || !self.audible);
         let order: Vec<usize> = (0..16).filter(|&ch| self.d.hw.active[ch]).collect();
-        // the track of each voice, numbered as the sequence opened them
+        // the track of each voice, by its number in the sequence as the player's table holds it
         let owners: Vec<i32> = if self.channels.is_some() && mix {
+            let player = self.player;
+            let numbers = self.mem().read(player + 8, 16).unwrap_or_default();
             (0..16)
                 .map(|ch| {
-                    let slot = self.voice_state(ch).3;
-                    slot.and_then(|s| tracks.iter().position(|&t| t == s)).map_or(-1, |k| k as i32)
+                    // the track that handed the voice its note, a note too short to be seen linked included
+                    let slot = self.watch().voice_note[ch].map(|n| n.0);
+                    slot.and_then(|s| numbers.iter().position(|&b| b != 0xFF && u32::from(b) == s)).map_or(-1, |k| k as i32)
                 })
                 .collect()
         } else {

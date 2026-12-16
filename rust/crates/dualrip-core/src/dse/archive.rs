@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::sedl::parse_sedl;
 use super::smdl::{Event, Smdl};
-use super::swdl::Swdl;
+use super::swdl::{Sample, Swdl};
 
 /// One extracted DSE member.
 pub struct Member {
@@ -298,6 +298,18 @@ impl Archive {
         self.named_banks(false)
     }
 
+    /// Returns the samples one sample bank stores, each with the preset banks whose programs play it from that bank.
+    pub fn stored_samples(&self, bank: usize) -> Vec<(&Sample, Vec<usize>)> {
+        let Some(stored) = self.banks.get(bank).filter(|stored| stored.is_sample_bank) else { return Vec::new() };
+        let sample_banks: Vec<usize> = (0..self.banks.len()).filter(|&i| self.banks[i].is_sample_bank).collect();
+        // a preset plays from the sample bank it pairs with, as its sounds do
+        let players: Vec<(usize, BTreeSet<u16>)> = (0..self.banks.len())
+            .filter(|&i| !self.banks[i].is_sample_bank && pair_bank(&sample_banks, &self.banks, i) == Some(bank))
+            .map(|i| (i, sample_ids(&self.banks[i])))
+            .collect();
+        stored.samples.iter().map(|sample| (sample, players.iter().filter(|(_, ids)| ids.contains(&sample.id)).map(|(i, _)| *i).collect())).collect()
+    }
+
     /// Returns the stream header of a stream entry, None for other kinds.
     pub fn stream_info(&self, entry: &Entry) -> Option<super::sadl::Stream> {
         let data = self.streams.get(entry.stream?)?;
@@ -340,20 +352,20 @@ fn pair_preset(presets: &[usize], banks: &[Swdl], bank_names: &[String], seq_nam
 }
 
 /// Returns the sample bank holding every sample a preset needs, else the one covering the most of them, or None when none overlaps.
-fn pair_bank(sample_banks: &[usize], banks: &[Swdl], preset: usize) -> Option<usize> {
-    let need = sample_ids(&banks[preset]);
+fn pair_bank<B: std::borrow::Borrow<Swdl>>(sample_banks: &[usize], banks: &[B], preset: usize) -> Option<usize> {
+    let need = sample_ids(banks[preset].borrow());
     if need.is_empty() {
         return sample_banks.first().copied();
     }
     for &index in sample_banks {
-        let available: BTreeSet<u16> = banks[index].samples.iter().map(|s| s.id).collect();
+        let available: BTreeSet<u16> = banks[index].borrow().samples.iter().map(|s| s.id).collect();
         if need.is_subset(&available) {
             return Some(index);
         }
     }
     let mut best: Option<(usize, usize, usize)> = None;
     for &index in sample_banks {
-        let available: BTreeSet<u16> = banks[index].samples.iter().map(|s| s.id).collect();
+        let available: BTreeSet<u16> = banks[index].borrow().samples.iter().map(|s| s.id).collect();
         let overlap = need.intersection(&available).count();
         if overlap == 0 {
             continue;
