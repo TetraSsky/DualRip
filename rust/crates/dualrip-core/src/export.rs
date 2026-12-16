@@ -861,13 +861,13 @@ pub fn entry_tracks(sdat: &Sdat, blob: &[u8], start: usize, bank_id: usize) -> V
     crate::choices::sequence_tracks(Format::Sseq, blob, start, &|program, key| bank_sounds(&bank, &waves, program, key))
 }
 
-/// Returns the masks of the tracks the game mutes on a sequence, empty when its code does not tie any to it.
+/// Returns the masks of the tracks each state of the game leaves muted on a sequence, empty when its code does not tie any to it.
 pub fn sequence_mixes(sdat: &Sdat, sid: usize) -> &[u16] {
     let mixes = sdat.program.as_ref().and_then(|program| u32::try_from(sid).ok().and_then(|q| program.mixes.sequences.get(&q)));
     mixes.map_or(&[], Vec::as_slice)
 }
 
-/// Returns the renders of a sequence with each set of tracks its game mutes, one per union of its masks.
+/// Returns the renders of a sequence with each set of tracks its game leaves muted, one per state of its code.
 ///
 /// A mix that sounds like the plain renders or an earlier mix, or that leaves nothing heard, makes no file.
 pub fn render_mixes(
@@ -880,7 +880,7 @@ pub fn render_mixes(
     plain: &[RenderResult],
 ) -> Vec<RenderResult> {
     let mut out: Vec<RenderResult> = Vec::new();
-    for mask in crate::trackmix::combos(masks) {
+    for &mask in masks {
         let tracks: Vec<usize> = (0..16).filter(|&t| mask >> t & 1 != 0).collect();
         let view = Channels::new(Unit::Tracks, (0..16).map(|t| mask >> t & 1 != 0).collect());
         let mut res = render_one(sdat, blob, entry, rate, resolver, &[], &[], Some(&view));

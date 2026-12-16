@@ -68,7 +68,7 @@ impl SdatFile {
 
     /// Returns the mixes the game's code makes of a standalone sequence by muting tracks, each a mask of the muted tracks.
     fn track_mixes(&self, sid: usize) -> Vec<u16> {
-        dualrip_core::trackmix::combos(dualrip_core::export::sequence_mixes(&self.inner, sid))
+        dualrip_core::export::sequence_mixes(&self.inner, sid).to_vec()
     }
 
     /// Returns the numbers of the tracks of a sequence starting at offset start of blob that play a note bank bank_id can sound, in order.

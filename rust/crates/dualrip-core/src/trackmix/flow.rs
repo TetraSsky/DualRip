@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::arm::{decode, Alu, Amount, Insn, Op, Operand, Shift, AL, LR, PC, SP};
+use super::arm::{decode, decode_thumb, Alu, Amount, Insn, Op, Operand, Shift, AL, LR, PC, SP};
 use super::image::Section;
 
 /// A symbolic value.
@@ -192,9 +192,14 @@ impl<'a> View<'a> {
         Some(s.data[at..at + width as usize].iter().rev().fold(0u32, |v, &b| v << 8 | u32::from(b)))
     }
 
-    /// Returns the instruction at addr, or None when no section holds it.
+    /// Returns the instruction at addr, Thumb when bit 0 is set, or None when no section holds it.
     pub fn insn(&self, addr: u32) -> Option<Insn> {
-        self.read(addr, 4).map(|w| decode(w, addr))
+        if addr & 1 == 0 {
+            return self.read(addr, 4).map(|w| decode(w, addr));
+        }
+        let at = addr & !1;
+        let h = self.read(at, 2)?;
+        Some(decode_thumb(h as u16, self.read(at.wrapping_add(2), 2).unwrap_or(0) as u16, addr))
     }
 }
 
@@ -254,7 +259,7 @@ fn operand(s: &State, i: &Insn, op: &Operand) -> Val {
     match *op {
         Operand::Imm(v) => Val::Const(v),
         Operand::Reg(rm, shift, amount) => {
-            let v = if rm == PC { Val::Const(i.addr.wrapping_add(8)) } else { s.r[rm as usize].clone() };
+            let v = if rm == PC { Val::Const(i.pc) } else { s.r[rm as usize].clone() };
             let n = match amount {
                 Amount::Imm(n) => Some(n),
                 Amount::Reg(rs) => s.r[rs as usize].constant().map(|n| n & 0xFF),
@@ -323,7 +328,7 @@ pub fn walk(view: &View, start: u32, watch: &mut dyn Watch, limits: Limits) -> u
                 };
                 match taken {
                     Some(false) => {
-                        s.pc = i.addr.wrapping_add(4);
+                        s.pc = i.next;
                         continue;
                     }
                     Some(true) => {}
@@ -333,7 +338,7 @@ pub fn walk(view: &View, start: u32, watch: &mut dyn Watch, limits: Limits) -> u
                             other.cons.push(Cond { cc: negate(i.cond), a: a.clone(), b: b.clone() });
                             s.cons.push(Cond { cc: i.cond, a: a.clone(), b: b.clone() });
                         }
-                        other.pc = i.addr.wrapping_add(4);
+                        other.pc = i.next;
                         stack.push(other);
                     }
                 }
@@ -349,23 +354,24 @@ pub fn walk(view: &View, start: u32, watch: &mut dyn Watch, limits: Limits) -> u
 
 /// Runs one instruction, returning true when the path ends.
 fn step(view: &View, s: &mut State, i: &Insn, watch: &mut dyn Watch) -> bool {
-    s.pc = i.addr.wrapping_add(4);
+    s.pc = i.next;
     match i.op {
         Op::Branch { target, link: false } => {
             s.pc = target;
             false
         }
         Op::Branch { target, link: true } => {
-            let ret = watch.call(s, i.addr, Some(target & !1));
+            let ret = watch.call(s, i.addr, Some(target));
             clobber(s, ret.unwrap_or(Val::Ret(i.addr)));
             false
         }
         Op::BranchReg { rm, link } => {
-            if rm == LR && !link {
+            // a jump to the return address, in the link register or reloaded from the stack, is a return
+            if !link && (rm == LR || s.r[rm as usize] == Val::Link) {
                 watch.ret(s);
                 return true;
             }
-            let target = s.r[rm as usize].constant().map(|t| t & !1);
+            let target = s.r[rm as usize].constant();
             let ret = watch.call(s, i.addr, target);
             if link {
                 clobber(s, ret.unwrap_or(Val::Ret(i.addr)));
@@ -377,7 +383,7 @@ fn step(view: &View, s: &mut State, i: &Insn, watch: &mut dyn Watch) -> bool {
         }
         Op::Block { load, rn, regs, pre, up, back } => block(view, s, watch, load, rn, regs, pre, up, back),
         Op::Transfer { load: true, width, signed, rd, rn, offset, down, pre, back } => {
-            let base = if rn == PC { Val::Const(i.addr.wrapping_add(8)) } else { s.r[rn as usize].clone() };
+            let base = if rn == PC { Val::Const(i.pc) } else { s.r[rn as usize].clone() };
             let off = signed_offset(s, i, &offset, down);
             let at = if pre { add(&base, &off) } else { base.clone() };
             let mut v = load(view, s, &at, width, rn == PC);
@@ -492,7 +498,7 @@ fn block(view: &View, s: &mut State, watch: &mut dyn Watch, load_: bool, rn: u8,
 
 /// Runs a data processing instruction.
 fn data(s: &mut State, i: &Insn, alu: Alu, flags: bool, rd: u8, rn: u8, op2: &Operand) -> bool {
-    let a = if rn == PC { Val::Const(i.addr.wrapping_add(8)) } else { s.r[rn as usize].clone() };
+    let a = if rn == PC { Val::Const(i.pc) } else { s.r[rn as usize].clone() };
     let b = operand(s, i, op2);
     let both = a.constant().zip(b.constant());
     let v = match alu {

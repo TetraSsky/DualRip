@@ -1,4 +1,6 @@
-//! Decodes ARM instructions into the operations the code reader follows.
+//! Decodes ARM and Thumb instructions into the operations the code reader follows.
+//!
+//! As on the processor, bit 0 of a code address marks Thumb code: an instruction read at an odd address is Thumb.
 
 /// Condition field value of an unconditional instruction.
 pub const AL: u8 = 14;
@@ -184,8 +186,12 @@ pub enum Op {
 /// A decoded instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Insn {
-    /// Address of the instruction.
+    /// Address of the instruction, with bit 0 set for Thumb.
     pub addr: u32,
+    /// Address of the next instruction, with bit 0 set for Thumb.
+    pub next: u32,
+    /// Value the instruction reads from the program counter.
+    pub pc: u32,
     /// Condition field.
     pub cond: u8,
     /// What it does.
@@ -286,7 +292,126 @@ pub fn decode(w: u32, addr: u32) -> Insn {
     } else {
         Op::Other { rd: None }
     };
-    Insn { addr, cond, op }
+    Insn { addr, next: addr.wrapping_add(4), pc: addr.wrapping_add(8), cond, op }
+}
+
+/// Returns a register operand, unshifted.
+fn plain(rm: u8) -> Operand {
+    Operand::Reg(rm, Shift::Lsl, Amount::Imm(0))
+}
+
+/// Returns a load or store with a fixed offset, without write back.
+fn transfer(load: bool, width: u8, signed: bool, rd: u8, rn: u8, offset: Operand) -> Op {
+    Op::Transfer { load, width, signed, rd, rn, offset, down: false, pre: true, back: false }
+}
+
+/// Returns the Thumb instruction h at addr, decoded, with next the halfword after it for the two halves of a call.
+pub fn decode_thumb(h: u16, next: u16, addr: u32) -> Insn {
+    let addr = addr & !1;
+    let h = u32::from(h);
+    let r = |shift: u32| (h >> shift & 7) as u8;
+    let data = |alu: Alu, flags: bool, rd: u8, rn: u8, op2: Operand| Op::Data { alu, flags, rd, rn, op2 };
+    let mut size = 2;
+    let mut cond = AL;
+    let op = match h >> 11 {
+        // shifts by an immediate
+        0..=2 => {
+            let shift = [Shift::Lsl, Shift::Lsr, Shift::Asr][(h >> 11) as usize];
+            let n = h >> 6 & 31;
+            let n = if n == 0 && shift != Shift::Lsl { 32 } else { n };
+            data(Alu::Mov, true, r(0), 0, Operand::Reg(r(3), shift, Amount::Imm(n)))
+        }
+        // additions and subtractions of a register or a three bit immediate
+        3 => {
+            let op2 = if h & 0x400 != 0 { Operand::Imm(h >> 6 & 7) } else { plain(r(6)) };
+            data(if h & 0x200 != 0 { Alu::Sub } else { Alu::Add }, true, r(0), r(3), op2)
+        }
+        // moves, comparisons, additions and subtractions of an eight bit immediate
+        4..=7 => {
+            let alu = [Alu::Mov, Alu::Cmp, Alu::Add, Alu::Sub][(h >> 11 & 3) as usize];
+            data(alu, true, if alu == Alu::Cmp { 0 } else { r(8) }, r(8), Operand::Imm(h & 0xFF))
+        }
+        8 if h & 0x400 == 0 => {
+            let (rd, rs) = (r(0), r(3));
+            let shift = |sh: Shift| Operand::Reg(rd, sh, Amount::Reg(rs));
+            match h >> 6 & 15 {
+                0 => data(Alu::And, true, rd, rd, plain(rs)),
+                1 => data(Alu::Eor, true, rd, rd, plain(rs)),
+                2 => data(Alu::Mov, true, rd, 0, shift(Shift::Lsl)),
+                3 => data(Alu::Mov, true, rd, 0, shift(Shift::Lsr)),
+                4 => data(Alu::Mov, true, rd, 0, shift(Shift::Asr)),
+                5 => data(Alu::Adc, true, rd, rd, plain(rs)),
+                6 => data(Alu::Sbc, true, rd, rd, plain(rs)),
+                7 => data(Alu::Mov, true, rd, 0, shift(Shift::Ror)),
+                8 => data(Alu::Tst, true, 0, rd, plain(rs)),
+                9 => data(Alu::Rsb, true, rd, rs, Operand::Imm(0)),
+                10 => data(Alu::Cmp, true, 0, rd, plain(rs)),
+                11 => data(Alu::Cmn, true, 0, rd, plain(rs)),
+                12 => data(Alu::Orr, true, rd, rd, plain(rs)),
+                13 => Op::Mul { rd, rm: rd, rs, acc: None },
+                14 => data(Alu::Bic, true, rd, rd, plain(rs)),
+                _ => data(Alu::Mvn, true, rd, 0, plain(rs)),
+            }
+        }
+        // operations on the high registers, and branches through a register
+        8 if h & 0x300 != 0x300 => {
+            let rd = (h & 7 | (h >> 4 & 8)) as u8;
+            let rm = (h >> 3 & 15) as u8;
+            match h >> 8 & 3 {
+                0 => data(Alu::Add, false, rd, rd, plain(rm)),
+                1 => data(Alu::Cmp, true, 0, rd, plain(rm)),
+                _ => data(Alu::Mov, false, rd, 0, plain(rm)),
+            }
+        }
+        8 => Op::BranchReg { rm: (h >> 3 & 15) as u8, link: h & 0x80 != 0 },
+        // a load relative to the word holding the program counter
+        9 => transfer(true, 4, false, r(8), 15, Operand::Imm((h & 0xFF) * 4)),
+        10 | 11 if h & 0x200 == 0 => {
+            let (load, width) = [(false, 4), (false, 1), (true, 4), (true, 1)][(h >> 10 & 3) as usize];
+            transfer(load, width, false, r(0), r(3), plain(r(6)))
+        }
+        10 | 11 => {
+            let (load, width, signed) = [(false, 2, false), (true, 1, true), (true, 2, false), (true, 2, true)][(h >> 10 & 3) as usize];
+            transfer(load, width, signed, r(0), r(3), plain(r(6)))
+        }
+        12 | 13 => transfer(h & 0x800 != 0, 4, false, r(0), r(3), Operand::Imm((h >> 6 & 31) * 4)),
+        14 | 15 => transfer(h & 0x800 != 0, 1, false, r(0), r(3), Operand::Imm(h >> 6 & 31)),
+        16 | 17 => transfer(h & 0x800 != 0, 2, false, r(0), r(3), Operand::Imm((h >> 6 & 31) * 2)),
+        18 | 19 => transfer(h & 0x800 != 0, 4, false, r(8), SP, Operand::Imm((h & 0xFF) * 4)),
+        20 | 21 => data(Alu::Add, false, r(8), if h & 0x800 != 0 { SP } else { PC }, Operand::Imm((h & 0xFF) * 4)),
+        22 | 23 if h & 0x0F00 == 0 => {
+            let alu = if h & 0x80 != 0 { Alu::Sub } else { Alu::Add };
+            data(alu, false, SP, SP, Operand::Imm((h & 0x7F) * 4))
+        }
+        // pushes with the link register and pops with the program counter
+        22 | 23 if h & 0x0600 == 0x0400 => {
+            let load = h & 0x800 != 0;
+            let extra = if h & 0x100 == 0 {
+                0
+            } else if load {
+                1 << PC
+            } else {
+                1 << LR
+            };
+            Op::Block { load, rn: SP, regs: (h & 0xFF) as u16 | extra, pre: !load, up: load, back: true }
+        }
+        24 | 25 => Op::Block { load: h & 0x800 != 0, rn: r(8), regs: (h & 0xFF) as u16, pre: false, up: true, back: true },
+        // conditional branches, the last two conditions being undefined and the software interrupt
+        26 | 27 if h >> 8 & 15 < 14 => {
+            cond = (h >> 8 & 15) as u8;
+            Op::Branch { target: addr.wrapping_add(4).wrapping_add((signed(h & 0xFF, 8) * 2) as u32) | 1, link: false }
+        }
+        28 => Op::Branch { target: addr.wrapping_add(4).wrapping_add((signed(h & 0x7FF, 11) * 2) as u32) | 1, link: false },
+        // the first half of a call, followed by its second half staying in Thumb or going to ARM
+        30 if next >> 11 == 31 || (next >> 11 == 29 && next & 1 == 0) => {
+            size = 4;
+            let base = addr.wrapping_add(4).wrapping_add((signed(((h & 0x7FF) << 12) | (u32::from(next) & 0x7FF) << 1, 23)) as u32);
+            Op::Branch { target: if next >> 11 == 31 { base | 1 } else { base & !3 }, link: true }
+        }
+        _ => Op::Other { rd: None },
+    };
+    // the program counter reads as the word holding the instruction plus four, as loads and address computations see it
+    Insn { addr: addr | 1, next: addr.wrapping_add(size) | 1, pc: addr.wrapping_add(4) & !3, cond, op }
 }
 
 #[cfg(test)]
@@ -303,5 +428,32 @@ mod tests {
         assert_eq!((load, width, rd, rn, offset), (true, 2, 1, 3, Operand::Imm(0x38)));
         // push {r4, lr}
         assert_eq!(decode(0xE92D_4010, 0).op, Op::Block { load: false, rn: SP, regs: 0x4010, pre: true, up: false, back: true });
+    }
+
+    #[test]
+    fn decodes_the_common_thumb_forms() {
+        // push {r4, lr} and pop {r4, pc}
+        assert_eq!(decode_thumb(0xB510, 0, 0x101).op, Op::Block { load: false, rn: SP, regs: 0x4010, pre: true, up: false, back: true });
+        assert_eq!(decode_thumb(0xBD10, 0, 0x101).op, Op::Block { load: true, rn: SP, regs: 0x8010, pre: false, up: true, back: true });
+        // bl staying in Thumb and blx going to ARM, both four bytes long
+        let bl = decode_thumb(0xF000, 0xF802, 0x100);
+        assert_eq!((bl.op, bl.addr, bl.next), (Op::Branch { target: 0x109, link: true }, 0x101, 0x105));
+        assert_eq!(decode_thumb(0xF000, 0xE802, 0x100).op, Op::Branch { target: 0x108, link: true });
+        // ldr r0, [pc, #4] reads from the word holding the instruction plus four
+        let ldr = decode_thumb(0x4801, 0, 0x102);
+        assert_eq!(
+            (ldr.op, ldr.pc),
+            (
+                Op::Transfer { load: true, width: 4, signed: false, rd: 0, rn: PC, offset: Operand::Imm(4), down: false, pre: true, back: false },
+                0x104
+            )
+        );
+        // ldrh r0, [r1, #0x38]
+        let Op::Transfer { load, width, rd, rn, offset, .. } = decode_thumb(0x8F08, 0, 0).op else { panic!() };
+        assert_eq!((load, width, rd, rn, offset), (true, 2, 0, 1, Operand::Imm(0x38)));
+        // bne back by four bytes, and bx r3
+        let bne = decode_thumb(0xD1FC, 0, 0x110);
+        assert_eq!((bne.cond, bne.op), (1, Op::Branch { target: 0x10D, link: false }));
+        assert_eq!(decode_thumb(0x4718, 0, 0).op, Op::BranchReg { rm: 3, link: false });
     }
 }

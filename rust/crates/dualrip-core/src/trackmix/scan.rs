@@ -8,26 +8,35 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use super::arm::{Alu, Amount, Op, Operand, Shift, AL, LR, PC, SP};
-use super::flow::{walk, Cond, Limits, State, Val, View, Watch};
+use super::arm::{Alu, Amount, Insn, Op, Operand, Shift, AL, LR, PC, SP};
+use super::flow::{add, walk, Cond, Limits, State, Val, View, Watch};
 use super::image::Section;
 
 /// Instructions searched back from a store for the start of a short leaf.
 const LEAF_BACK: u32 = 9;
+/// Levels of callers searched above a function for the sequence it is called under.
+const GUARD_DEPTH: u8 = 2;
 /// Note tag of a sequence number given to a starting function.
 const SEQ: u8 = 0;
 /// Note tag of a mask given to a function storing it into the mask field.
 const MASK: u8 = 1;
+/// Note tag of a mask muted on the path.
+const MUTED: u8 = 2;
+/// Note tag of a mask heard again on the path.
+const UNMUTED: u8 = 3;
 
 /// Code of a program, indexed for the searches.
 pub struct Program<'a> {
     /// Sections of the program.
     sections: &'a [Section],
-    /// Branches of each section: site, target and whether it links.
+    /// Branches of each section: site, target and whether it links, Thumb addresses with bit 0 set.
     branches: Vec<Vec<(u32, u32, bool)>>,
-    /// Known function starts of each section, sorted.
+    /// Known function starts of each section, sorted, Thumb ones with bit 0 set.
     entries: Vec<Vec<u32>>,
 }
+
+/// Halfwords searched back from a Thumb instruction for the push starting its function.
+const THUMB_BACK: u32 = 4000;
 
 /// Returns true for a push of registers on the stack.
 fn is_push(op: &Op) -> bool {
@@ -56,11 +65,17 @@ impl<'a> Program<'a> {
                 let Some(i) = view.insn(addr) else { continue };
                 match i.op {
                     // only unconditional branches count, a data word read as code is rarely one
-                    Op::Branch { target, link } if i.cond >= AL => b.push((addr, target & !1, link)),
+                    Op::Branch { target, link } if i.cond >= AL => b.push((addr, target, link)),
                     Op::Transfer { load: true, rn: PC, offset: Operand::Imm(off), down: false, pre: true, .. } => {
-                        l.insert(addr.wrapping_add(8).wrapping_add(off));
+                        l.insert(i.pc.wrapping_add(off));
                     }
                     _ => {}
+                }
+            }
+            // calls in Thumb code are two halfwords, read at every halfword
+            for addr in (0..s.data.len() as u32 / 2).map(|k| (s.base + 2 * k) | 1) {
+                if let Some(Insn { op: Op::Branch { target, link: true }, .. }) = view.insn(addr) {
+                    b.push((addr, target, true));
                 }
             }
             branches.push(b);
@@ -75,12 +90,24 @@ impl<'a> Program<'a> {
                 if j != k && !other.reaches(s) {
                     continue;
                 }
-                ts.extend(branches[j].iter().filter(|&&(_, t, link)| link && s.holds(t) && (j == k || !other.holds(t))).map(|&(_, t, _)| t));
+                // a Thumb site is taken only for a target starting with a push, two halfwords of data rarely being a call to one
+                ts.extend(
+                    branches[j]
+                        .iter()
+                        .filter(|&&(site, t, link)| {
+                            link && s.holds(t) && (j == k || !other.holds(t)) && (site & 1 == 0 || view.insn(t).is_some_and(|i| is_push(&i.op)))
+                        })
+                        .map(|&(_, t, _)| t),
+                );
             }
             let plausible = |t: u32| -> bool {
                 let Some(i) = view.insn(t) else { return false };
                 if is_push(&i.op) {
                     return true;
+                }
+                // a Thumb function calling another starts with a push, a leaf is never needed
+                if t & 1 != 0 {
+                    return false;
                 }
                 // a function without a push starts right after the previous one's return, jump or literal pool
                 if !s.holds(t.wrapping_sub(4)) {
@@ -99,13 +126,15 @@ impl<'a> Program<'a> {
         View::new(self.sections, &self.sections[sec].name)
     }
 
-    /// Returns the start of the function holding addr in section sec: the closer of its push and the last known start.
+    /// Returns the start of the function holding addr in section sec: the closer of its push and the last known start of the same mode.
     fn func_start(&self, sec: usize, addr: u32) -> Option<u32> {
         let s = &self.sections[sec];
         let view = self.view(sec);
-        let push = (0..2000u32).map(|k| addr.wrapping_sub(4 * k)).take_while(|&a| s.holds(a)).find(|&a| view.insn(a).is_some_and(|i| is_push(&i.op)));
+        let thumb = addr & 1;
+        let (step, back) = if thumb != 0 { (2, THUMB_BACK) } else { (4, 2000) };
+        let push = (0..back).map(|k| addr.wrapping_sub(step * k)).take_while(|&a| s.holds(a)).find(|&a| view.insn(a).is_some_and(|i| is_push(&i.op)));
         let es = &self.entries[sec];
-        let called = es.partition_point(|&e| e <= addr).checked_sub(1).map(|n| es[n]);
+        let called = es[..es.partition_point(|&e| e <= addr)].iter().rev().find(|&&e| e & 1 == thumb).copied();
         push.into_iter().chain(called).max()
     }
 
@@ -448,9 +477,102 @@ fn is_seq_value(v: &Val, field: u32, st: &Starters, seq_arg: Option<u32>) -> boo
     seq_arg.is_some() && v.argument() == seq_arg
 }
 
+/// Returns c when it can be a sequence number: a halfword below 0xFFFF, the library giving -1 for no sequence.
+fn seq_number(c: u32) -> Option<u32> {
+    (c < 0xFFFF).then_some(c)
+}
+
 /// Returns the sequence numbers a path found a proven sequence number equal to.
 fn compared(cons: &[Cond], field: u32, st: &Starters, seq_arg: Option<u32>) -> BTreeSet<u32> {
-    cons.iter().filter(|c| c.cc == 0 && is_seq_value(&c.a, field, st, seq_arg)).filter_map(|c| c.b.constant()).collect()
+    cons.iter().filter(|c| c.cc == 0 && is_seq_value(&c.a, field, st, seq_arg)).filter_map(|c| c.b.constant().and_then(seq_number)).collect()
+}
+
+/// Calls followed knowing the functions that read the sequence number of a handle's player.
+struct SeqReads<'a, C, R> {
+    /// Offset of the number in a player.
+    field: u32,
+    /// Code read for the called functions.
+    view: &'a View<'a>,
+    /// Whether each function called so far reads the number, by address.
+    known: HashMap<u32, bool>,
+    /// Sees calls.
+    call: C,
+    /// Sees returns.
+    ret: R,
+}
+
+impl<C, R> Watch for SeqReads<'_, C, R>
+where
+    C: FnMut(&mut State, u32, Option<u32>),
+    R: FnMut(&State),
+{
+    fn call(&mut self, s: &mut State, site: u32, target: Option<u32>) -> Option<Val> {
+        (self.call)(s, site, target);
+        let t = target?;
+        let (view, field) = (self.view, self.field);
+        let reads = *self.known.entry(t).or_insert_with(|| reads_seq_no(view, t, field));
+        // the result is the number field of the player the handle given holds
+        reads.then(|| Val::Load(Rc::new(add(&Val::Load(Rc::new(s.r[0].clone()), 4), &Val::Const(field))), 2))
+    }
+
+    fn ret(&mut self, s: &State) {
+        (self.ret)(s)
+    }
+}
+
+/// Returns true when the function at f returns the number field of the player its first argument holds, or a constant.
+fn reads_seq_no(view: &View, f: u32, field: u32) -> bool {
+    let number = Val::Load(Rc::new(add(&Val::Load(Rc::new(Val::Arg(0)), 4), &Val::Const(field))), 2);
+    let mut calls = 0;
+    let mut results = Vec::new();
+    let mut hooks =
+        Hooks { call: |_: &mut State, _, _| calls += 1, store: |_: &State, _: &Val, _: &Val, _| {}, ret: |s: &State| results.push(s.r[0].clone()) };
+    walk(view, f, &mut hooks, Limits { paths: 8, steps: 24, ..Limits::default() });
+    calls == 0 && results.contains(&number) && results.iter().all(|v| *v == number || v.constant().is_some())
+}
+
+/// Returns the one sequence every call to g is made under, compared by its callers up to depth levels above.
+fn guarded_by(p: &Program, sec: usize, g: u32, field: u32, st: &Starters, depth: u8) -> Option<u32> {
+    let mut seqs = BTreeSet::new();
+    let callers = p.callers(sec, g);
+    if callers.is_empty() {
+        return None;
+    }
+    for (k, f, site) in callers {
+        let view = p.view(k);
+        let seq_arg = st.args.get(&f).copied();
+        let mut sets: Vec<BTreeSet<u32>> = Vec::new();
+        let mut watch = SeqReads {
+            field,
+            view: &view,
+            known: HashMap::new(),
+            call: |s: &mut State, at: u32, _| {
+                if at == site {
+                    sets.push(compared(&s.cons, field, st, seq_arg));
+                }
+            },
+            ret: |_: &State| {},
+        };
+        walk(&view, f, &mut watch, Limits { paths: 400, ..Limits::default() });
+        if sets.is_empty() {
+            return None;
+        }
+        for set in sets {
+            match set.len() {
+                1 => seqs.extend(set),
+                // a call made without a comparison is guarded only by the callers of its own function
+                0 if depth > 0 => {
+                    seqs.insert(guarded_by(p, k, f, field, st, depth - 1)?);
+                }
+                _ => return None,
+            }
+        }
+    }
+    let mut seqs = seqs.into_iter();
+    match (seqs.next(), seqs.next()) {
+        (Some(q), None) => Some(q),
+        _ => None,
+    }
 }
 
 /// Returns the low sixteen bits of m when it mutes some tracks but not all.
@@ -462,7 +584,7 @@ fn useful(m: u32) -> Option<u16> {
 /// Track masks a game mutes: those tied to a sequence, and every mask found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackMixes {
-    /// Masks the game mutes on a sequence, by sequence number.
+    /// The sets of tracks the game leaves muted on a sequence, each the mask of one state its code reaches, by sequence number.
     pub sequences: BTreeMap<u32, Vec<u16>>,
     /// Every mask found, tied to a sequence or not.
     pub presets: Vec<u16>,
@@ -487,40 +609,59 @@ pub fn find(arm9: &[Section], arm7: &[Section]) -> TrackMixes {
     let mut all = BTreeSet::new();
     let mut fields = BTreeMap::new();
     for &(k, g) in &funcs {
-        let mut calls: Vec<(Val, Val, Vec<Cond>)> = Vec::new();
-        walk(
-            &p.view(k),
-            g,
-            &mut OnCalls(|s: &mut State, _, t: Option<u32>| {
+        let mut ends: Vec<State> = Vec::new();
+        let view = p.view(k);
+        let mut watch = SeqReads {
+            field,
+            view: &view,
+            known: HashMap::new(),
+            call: |s: &mut State, _, t: Option<u32>| {
                 if t.is_some_and(|t| targets.contains(&t)) {
-                    calls.push((s.r[1].clone(), s.r[2].clone(), s.cons.clone()));
+                    let (mask, flag) = (s.r[1].clone(), s.r[2].clone());
+                    s.notes.push((if flag == Val::Const(0) { UNMUTED } else { MUTED }, mask));
                 }
-            }),
-            Limits::default(),
-        );
+            },
+            ret: |s: &State| ends.push(s.clone()),
+        };
+        walk(&view, g, &mut watch, Limits::default());
         let seq_arg = st.args.get(&g).copied();
-        for (mask, flag, cons) in calls {
-            if flag == Val::Const(0) {
-                continue;
-            }
-            match &mask {
-                Val::Const(m) => {
-                    let Some(m) = useful(*m) else { continue };
-                    all.insert(m);
-                    let seqs = compared(&cons, field, &st, seq_arg);
-                    if let (1, Some(&q)) = (seqs.len(), seqs.first()) {
-                        by_seq.entry(q).or_default().insert(m);
-                    }
-                }
-                // a mask read from a field of an object argument comes from the functions storing into that field
-                Val::Load(at, w) => {
-                    if let Val::Add(base, off) = &**at {
-                        if matches!(**base, Val::Arg(_)) {
-                            fields.insert(*off, *w);
+        let mut guard = None;
+        for s in &ends {
+            // the tracks a path leaves muted when it returns are one state of the game, the order of its calls applied
+            let mut state = Some(0u16);
+            for (tag, mask) in s.notes.iter().filter(|(tag, _)| matches!(*tag, MUTED | UNMUTED)) {
+                match mask {
+                    Val::Const(m) => {
+                        let m = (m & 0xFFFF) as u16;
+                        if let (MUTED, Some(useful)) = (*tag, useful(u32::from(m))) {
+                            all.insert(useful);
                         }
+                        state = state.map(|state| if *tag == MUTED { state | m } else { state & !m });
                     }
+                    // a mask read from a field of an object argument comes from the functions storing into that field
+                    Val::Load(at, w) if *tag == MUTED => {
+                        if let Val::Add(base, off) = &**at {
+                            if matches!(**base, Val::Arg(_)) {
+                                fields.insert(*off, *w);
+                            }
+                        }
+                        state = None;
+                    }
+                    // a mask the path cannot tell leaves its state unknown
+                    _ => state = None,
                 }
-                _ => {}
+            }
+            let Some(state) = state.and_then(|state| useful(u32::from(state))) else { continue };
+            all.insert(state);
+            let seqs = compared(&s.cons, field, &st, seq_arg);
+            // a function comparing no sequence itself goes with the one its callers compare before calling it
+            let q = match (seqs.len(), seqs.first()) {
+                (1, Some(&q)) => Some(q),
+                (0, _) => *guard.get_or_insert_with(|| guarded_by(&p, k, g, field, &st, GUARD_DEPTH)),
+                _ => None,
+            };
+            if let Some(q) = q {
+                by_seq.entry(q).or_default().insert(state);
             }
         }
     }
@@ -539,7 +680,10 @@ fn field_masks(p: &Program, st: &Starters, field: u32, off: u32, width: u8) -> B
     let mut stores_in = BTreeSet::new();
     for (k, s) in p.sections.iter().enumerate() {
         let view = p.view(k);
-        for addr in (0..s.data.len() as u32 / 4).map(|n| s.base + 4 * n) {
+        // words read as ARM, then halfwords read as Thumb
+        let arm = (0..s.data.len() as u32 / 4).map(|n| s.base + 4 * n);
+        let thumb = (0..s.data.len() as u32 / 2).map(|n| (s.base + 2 * n) | 1);
+        for addr in arm.chain(thumb) {
             let hit = view
                 .insn(addr)
                 .is_some_and(|i| matches!(i.op, Op::Transfer { load: false, width: w, offset: Operand::Imm(o), down: false, pre: true, .. } if w == width && o == off));
@@ -609,11 +753,11 @@ fn field_masks(p: &Program, st: &Starters, field: u32, off: u32, width: u8) -> B
             }
             let mut seqs = compared(&s.cons, field, st, seq_arg);
             let started: Vec<&Val> = s.notes.iter().filter(|(tag, _)| *tag == SEQ).map(|(_, v)| v).collect();
-            seqs.extend(started.iter().filter_map(|v| v.constant()));
+            seqs.extend(started.iter().filter_map(|v| v.constant().and_then(seq_number)));
             // a sequence passed in as an argument is known from the calls to the function
             for n in started.iter().filter_map(|v| v.argument()).collect::<BTreeSet<_>>() {
                 for (j, caller, site) in p.callers(k, g) {
-                    seqs.extend(const_args_at(p, j, caller, site, n));
+                    seqs.extend(const_args_at(p, j, caller, site, n).into_iter().filter_map(seq_number));
                 }
             }
             // a field mask only counts with the sequence it goes with
@@ -637,4 +781,63 @@ fn const_args_at(p: &Program, sec: usize, caller: u32, site: u32, n: u32) -> BTr
         walk(&p.view(sec), caller, watch, Limits { paths: 200, ..Limits::default() });
     }
     vals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Code of the handle function returning its player's number, or -1 when the player plays no sequence.
+    const SEQ_NO: [u32; 10] =
+        [0xE5901000, 0xE3510000, 0x03E00000, 0x012FFF1E, 0xE5901000, 0xE1D103B4, 0xE3500001, 0x13E00000, 0x01D103B8, 0xE12FFF1E];
+
+    /// Returns a section of the resident code holding words from address 0x02000000.
+    fn code(words: &[u32]) -> Vec<Section> {
+        vec![Section { name: "arm9".to_string(), base: 0x0200_0000, data: words.iter().flat_map(|w| w.to_le_bytes()).collect() }]
+    }
+
+    #[test]
+    fn a_function_returning_the_number_field_reads_the_sequence_number() {
+        let secs = code(&SEQ_NO);
+        let view = View::new(&secs, "arm9");
+        assert!(reads_seq_no(&view, 0x0200_0000, 0x38));
+        // another field of the player is not the number
+        assert!(!reads_seq_no(&view, 0x0200_0000, 0x3C));
+    }
+
+    #[test]
+    fn a_function_comparing_nothing_goes_with_the_sequence_its_caller_compares() {
+        let mut words = SEQ_NO.to_vec();
+        // the muting function, then its caller reading the number of the handle at offset 4 and calling it on 0x12 only
+        words.push(0xE12FFF1E);
+        words.extend([0xE92D4010, 0xE1A04000, 0xE5940004, 0xEBFFFFF0, 0xE3500012, 0x18BD8010, 0xE1A00004, 0xEBFFFFF6, 0xE8BD8010]);
+        let secs = code(&words);
+        let p = Program::new(&secs);
+        let st = Starters { args: HashMap::new(), globals: HashSet::new() };
+        assert_eq!(guarded_by(&p, 0, 0x0200_0028, 0x38, &st, GUARD_DEPTH), Some(0x12));
+        // a caller that calls it under any sequence ties it to none
+        words[15] = 0xE1A00000;
+        let secs = code(&words);
+        let p = Program::new(&secs);
+        assert_eq!(guarded_by(&p, 0, 0x0200_0028, 0x38, &st, GUARD_DEPTH), None);
+    }
+
+    #[test]
+    fn a_thumb_caller_ties_an_arm_function_to_the_sequence_it_compares() {
+        let mut words = SEQ_NO.to_vec();
+        words.push(0xE12FFF1E);
+        // push {r4, lr}, r4 = r0, r0 = [r4 + 4], blx to the reader, compare with 0x12, skip unless equal, blx to the function,
+        // then pop {r4}, pop {r3} and bx r3 returning through the reloaded link register
+        words.extend([0x1C04B510, 0xF7FF6860, 0x2812EFE6, 0x1C20D102, 0xEFF4F7FF, 0xBC08BC10, 0x00004718]);
+        let secs = code(&words);
+        let p = Program::new(&secs);
+        let st = Starters { args: HashMap::new(), globals: HashSet::new() };
+        assert_eq!(p.callers(0, 0x0200_0028), vec![(0, 0x0200_002D, 0x0200_003D)]);
+        assert_eq!(guarded_by(&p, 0, 0x0200_0028, 0x38, &st, GUARD_DEPTH), Some(0x12));
+        // without the comparison the call is made under any sequence
+        words[13] = 0x46C0EFE6;
+        let secs = code(&words);
+        let p = Program::new(&secs);
+        assert_eq!(guarded_by(&p, 0, 0x0200_0028, 0x38, &st, GUARD_DEPTH), None);
+    }
 }
