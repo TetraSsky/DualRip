@@ -1529,6 +1529,9 @@ class MainWindow(QMainWindow):
         self._follow_audio()
         if kind in ('entry', 'seq') and isinstance(sdat, SdatFile):
             self._offer_track_mixes(sdat, kind, it)
+        if self.channel_panel.is_live():
+            # another mix of the playing sound, mix 0 included, applies to what plays
+            self._on_channels_changed(*self.channel_panel.view())
         for lbl in (self.lbl_bank, self.lbl_format, self.lbl_volume, self.lbl_duration, self.lbl_loop, self.lbl_status):
             lbl.setText('-')
         shown_banks = []
@@ -2458,7 +2461,7 @@ class MainWindow(QMainWindow):
 
     def _on_channels_changed(self, unit, muted):
         """Remembers whether the panel is open and gives the playing preview its new mix."""
-        save_settings({'channels_open': unit is not None})
+        save_settings({'channels_open': self.channel_panel.is_open()})
         worker = self._preview_worker
         if worker is not None and hasattr(worker, 'set_channels'):
             worker.set_channels(unit, muted)

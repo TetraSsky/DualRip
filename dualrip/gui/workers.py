@@ -129,7 +129,9 @@ class _LiveWorker(_ThreadWorker):
         self._channels = (unit, list(muted))
 
     def set_channels(self, unit, muted):
-        """Sets the channel view of the mix, the buffered audio being replaced by the new mix without a gap."""
+        """Sets the channel view of the mix, the buffered audio being replaced by the new mix without a gap, and nothing done for the same view."""
+        if (unit, list(muted)) == self._channels:
+            return
         self.use_channels(unit, muted)
         self._remix.set()
 

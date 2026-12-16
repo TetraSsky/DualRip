@@ -282,6 +282,10 @@ class ChannelPanel(QFrame):
             self.unit_buttons.get(self._unit, self.unit_buttons['voices']).setChecked(True)
         self._rebuild()
 
+    def is_live(self):
+        """Returns whether the playing audio is the shown sound's."""
+        return self._live
+
     def set_silent(self):
         """Drops the track cells of a sound found to play nothing."""
         if self._tracks != []:
@@ -332,9 +336,7 @@ class ChannelPanel(QFrame):
             self.apply_mask(mask)
 
     def view(self):
-        """Returns the unit and the muted flags of the mix, a None unit while folded."""
-        if not self.is_open():
-            return None, []
+        """Returns the unit and the flags of muted channels, or None and an empty list when folded and no solo or mute is on."""
         # the flags go by channel number, a number without a cell being heard unless a solo is on
         size = max((cell.index + 1 for cell in self._cells), default=0)
         solos = [False] * size
@@ -342,6 +344,8 @@ class ChannelPanel(QFrame):
         for cell in self._cells:
             solos[cell.index] = cell.solo.isChecked()
             mutes[cell.index] = cell.mute.isChecked()
+        if not self.is_open() and not any(solos) and not any(mutes):
+            return None, []
         if any(solos):
             return self._unit, [not s for s in solos]
         return self._unit, mutes
