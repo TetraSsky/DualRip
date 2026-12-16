@@ -21,6 +21,11 @@ from .._core import (
     rip_sdfd_folder,
     rip_sequences,
     rip_streams,
+    rip_wave_archive,
+    rip_ctr_war,
+    rip_dse_samples,
+    rip_sdfd_samples,
+    sdfd_waves,
     write_sound,
     preview_variables,
     sequence_renderer,
@@ -561,6 +566,22 @@ class ChannelExportWorker(_ThreadWorker):
         except Exception as exc:
             self._emit(self.failed, str(exc))
 
+def stored_wave_count(sdat, kind, ident, sel):
+    """Returns the waves a stored-wave job writes: the selected ones, else every wave of the archive or block."""
+    if sel is not None:
+        return len(sel)
+    if kind == 'swar':
+        return next((count for wid, _n, count in sdat.wave_archive_list if wid == ident), 0)
+    if kind == 'dswdl':
+        return sdat.sample_banks.get(ident, 0)
+    if kind == 'cwar':
+        try:
+            return sdat.war_wave_count(ident)
+        except (LookupError, ValueError):
+            return 0
+    return len(sdfd_waves(sdat, ident))
+
+
 class BatchWorker(_ThreadWorker):
     """Writes a list of jobs to disk, reporting progress and supporting cancellation."""
 
@@ -607,6 +628,8 @@ class BatchWorker(_ThreadWorker):
             return len(self._seq_ids(sk, sel))
         if kind == 'strm':
             return len(self._strm_ids(sk, sel))
+        if kind in ('swar', 'sfpool', 'cwar', 'dswdl'):
+            return stored_wave_count(self._sdat(sk), kind, ident, sel)
         if kind == 'carc':
             # counts output files, a stream may produce several
             sdat = self._sdat(sk)
@@ -709,6 +732,22 @@ class BatchWorker(_ThreadWorker):
                         override_map=self._override,
                         progress=progress,
                         should_cancel=self._cancel.is_set,
+                    )
+                elif kind == 'swar':
+                    summary = rip_wave_archive(
+                        sdat, ident, self._out_root, format=self._format, only=sel, progress=progress, should_cancel=self._cancel.is_set
+                    )
+                elif kind == 'dswdl':
+                    summary = rip_dse_samples(
+                        sdat, ident, self._out_root, format=self._format, only=sel, progress=progress, should_cancel=self._cancel.is_set
+                    )
+                elif kind == 'cwar':
+                    summary = rip_ctr_war(
+                        sdat, ident, self._out_root, format=self._format, only=sel, progress=progress, should_cancel=self._cancel.is_set
+                    )
+                elif kind == 'sfpool':
+                    summary = rip_sdfd_samples(
+                        sdat, ident, self._out_root, format=self._format, only=sel, progress=progress, should_cancel=self._cancel.is_set
                     )
                 elif kind == 'strm':
                     summary = rip_streams(

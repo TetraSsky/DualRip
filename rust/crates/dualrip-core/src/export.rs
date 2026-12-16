@@ -1496,31 +1496,8 @@ pub fn render_sdfd_sample(archive: &SdfdArchive, block: usize, offset: usize, ke
     let Some((samples, rate, loop_start)) = archive.sample_pcm(block, offset) else {
         return RenderResult::error(offset, &name, String::new(), "unreadable sample".to_string());
     };
-    let frames = samples.len();
-    let loop_marks = loop_start.map(|start| (start as i64, frames as i64));
-    // the sample is its only channel, heard on both sides
-    let mut alone = Pcm { rate, channels: vec![samples], loop_marks };
-    let taps = file_view(&mut alone, muted);
-    let pcm = Pcm { rate, channels: vec![alone.channels[0].clone(), alone.channels[0].clone()], loop_marks };
-    let interleaved = pcm.interleaved();
-    let peak = peak_of(&interleaved);
-    let mut res = RenderResult {
-        taps,
-        index: offset,
-        name,
-        status: status_of(frames, peak, loop_marks.is_some()),
-        rate: Some(rate),
-        sample_rate: rate,
-        ..RenderResult::default()
-    };
-    res.duration = frames as f64 / f64::from(rate.max(1));
-    res.loop_start = loop_marks.map(|(start, _)| start as f64 / f64::from(rate.max(1)));
-    res.loop_end = loop_marks.map(|(_, end)| end as f64 / f64::from(rate.max(1)));
-    res.peak = peak;
-    if keep_audio {
-        res.audio = Some(pcm.stereo());
-    }
-    res
+    let looped = loop_to_end(loop_start, samples.len());
+    stored_result(offset, name, vec![samples], rate, looped, keep_audio, muted).0
 }
 
 /// Exports one folder of an SDFD archive, one WAV per variant of each sound, the wanted variants only when given.
@@ -1637,6 +1614,429 @@ pub fn rip_sbin_file(
         Ok(res)
     })?;
     batch.finish(bank.name.clone(), bank.name.clone(), total, None)
+}
+
+/// One wave as its archive stores it: where it lies, how it is encoded and which banks play it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredWave {
+    /// Position of the wave in its archive.
+    pub index: usize,
+    /// Offset of the wave's header in its archive.
+    pub offset: usize,
+    /// Encoding of the stored samples: PCM8, PCM16, IMA-ADPCM or DSP-ADPCM.
+    pub encoding: &'static str,
+    /// Channels the wave stores.
+    pub channels: usize,
+    /// Sample rate in Hz.
+    pub rate: u32,
+    /// Frames of the wave.
+    pub frames: usize,
+    /// Loop start in frames, None for a wave played once.
+    pub loop_start: Option<usize>,
+    /// Banks whose instruments play the wave, empty when none does.
+    pub banks: Vec<usize>,
+    /// Sounds that play the wave themselves, by sound index, empty when none does.
+    pub sounds: Vec<usize>,
+}
+
+/// Returns the name of the encoding of a DS wave from its format number.
+fn ds_encoding(format: u32) -> &'static str {
+    match format {
+        0 => "PCM8",
+        1 => "PCM16",
+        _ => "IMA-ADPCM",
+    }
+}
+
+/// Returns the waves of one SDAT wave archive and its bytes, None for a missing or null slot.
+fn wave_archive(sdat: &Sdat, war: usize) -> Option<(&[u8], Vec<crate::sdat::swar::Swav>)> {
+    let data = sdat.file(sdat.wave_archives.get(war)?.file_id?);
+    Some((data, crate::sdat::swar::parse(data)))
+}
+
+/// Returns the banks of an SDAT whose instruments play each wave, keyed by wave archive and wave.
+fn wave_users(sdat: &Sdat) -> HashMap<(usize, usize), Vec<usize>> {
+    let mut users: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for (bid, slot) in sdat.banks.iter().enumerate() {
+        let Some(file_id) = slot.file_id else { continue };
+        let mut played = BTreeSet::new();
+        for entry in crate::sdat::sbnk::parse(sdat.file(file_id)) {
+            for note in &entry.notes {
+                // a drum set or key split names each range's record, any other slot is its own record
+                let record = if matches!(entry.record, 16 | 17) { (note.record & 0xFF) as u8 } else { entry.record };
+                let war = slot.wave_ids.get(usize::from(note.wave_archive)).copied().flatten();
+                if let (1, Some(war)) = (record, war) {
+                    played.insert((usize::from(war), usize::from(note.wave)));
+                }
+            }
+        }
+        for key in played {
+            users.entry(key).or_default().push(bid);
+        }
+    }
+    users
+}
+
+/// Returns every wave of an SDAT wave archive as the archive stores it, empty for a missing or null slot.
+pub fn sdat_waves(sdat: &Sdat, war: usize) -> Vec<StoredWave> {
+    let Some((_data, headers)) = wave_archive(sdat, war) else { return Vec::new() };
+    let users = wave_users(sdat);
+    headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| StoredWave {
+            index,
+            offset: header.offset,
+            encoding: ds_encoding(u32::from(header.wave_type)),
+            rate: wave_rate(header),
+            frames: (header.loop_start + header.length) as usize,
+            loop_start: (header.looping == 1).then_some(header.loop_start as usize),
+            channels: 1,
+            banks: users.get(&(war, index)).cloned().unwrap_or_default(),
+            sounds: Vec::new(),
+        })
+        .collect()
+}
+
+/// Returns the rate of an SDAT wave: its rate field, else the rate its timer gives the hardware.
+fn wave_rate(header: &crate::sdat::swar::Swav) -> u32 {
+    if header.sample_rate > 0 {
+        u32::from(header.sample_rate)
+    } else if header.time > 0 {
+        (crate::sdat::cprims::ARM7_CLOCK / 2.0 / f64::from(header.time)).round() as u32
+    } else {
+        0
+    }
+}
+
+/// Returns every sample an SDFD block stores, those no instrument plays included, as the block stores them.
+pub fn sdfd_waves(archive: &SdfdArchive, block: usize) -> Vec<StoredWave> {
+    archive
+        .samples(block)
+        .into_iter()
+        .enumerate()
+        .map(|(index, (stored, banks))| {
+            let (frames, loop_start) = archive.sample_pcm(block, stored.offset).map_or((0, None), |(pcm, _, start)| (pcm.len(), start));
+            let encoding = ds_encoding(stored.format);
+            StoredWave { index, offset: stored.offset, encoding, channels: 1, rate: stored.rate, frames, loop_start, banks, sounds: Vec::new() }
+        })
+        .collect()
+}
+
+/// Returns the loop of a wave that loops from a start to its last frame.
+fn loop_to_end(loop_start: Option<usize>, frames: usize) -> Option<(usize, usize)> {
+    loop_start.map(|start| (start, frames))
+}
+
+/// Returns the result of a wave played as stored, its channels as stored and at its own rate, with its loop and its samples.
+fn stored_result(
+    index: usize,
+    name: String,
+    channels: Vec<Vec<i16>>,
+    rate: u32,
+    looped: Option<(usize, usize)>,
+    keep_audio: bool,
+    muted: Option<&[bool]>,
+) -> (RenderResult, Pcm) {
+    let frames = channels.iter().map(Vec::len).max().unwrap_or(0);
+    let loop_marks = looped.filter(|&(start, end)| start < end && end <= frames).map(|(start, end)| (start as i64, end as i64));
+    let mut pcm = Pcm { rate, channels, loop_marks };
+    let taps = file_view(&mut pcm, muted);
+    let peak = pcm.peak();
+    let seconds = |frame: i64| frame as f64 / f64::from(rate.max(1));
+    let mut res = RenderResult {
+        taps,
+        index,
+        name,
+        status: status_of(frames, peak, loop_marks.is_some()),
+        rate: Some(rate),
+        sample_rate: rate,
+        ..RenderResult::default()
+    };
+    res.duration = seconds(frames as i64);
+    res.loop_start = loop_marks.map(|(start, _)| seconds(start));
+    res.loop_end = loop_marks.map(|(_, end)| seconds(end));
+    res.loop_marks = loop_marks;
+    res.peak = peak;
+    if keep_audio {
+        // a mono wave is heard on both sides
+        res.audio = Some(pcm.stereo());
+    }
+    (res, pcm)
+}
+
+/// Decodes one wave of an SDAT wave archive at its own rate, as its archive stores it.
+pub fn render_sdat_wave(sdat: &Sdat, war: usize, wave: usize, keep_audio: bool, muted: Option<&[bool]>) -> (RenderResult, Option<Pcm>) {
+    let name = format!("WAVE_{wave:03}");
+    let Some((data, headers)) = wave_archive(sdat, war) else {
+        return (RenderResult::error(wave, &name, String::new(), "no wave archive in this slot".to_string()), None);
+    };
+    let Some(header) = headers.get(wave) else { return (RenderResult::error(wave, &name, String::new(), "no such wave".to_string()), None) };
+    let frames = (header.loop_start + header.length) as usize;
+    let mut samples: Vec<i16> = crate::sdat::swar::decode(data, header.offset).into_iter().map(|value| value.clamp(-32768, 32767) as i16).collect();
+    samples.truncate(frames);
+    let looped = loop_to_end((header.looping == 1).then_some(header.loop_start as usize), samples.len());
+    let (res, pcm) = stored_result(wave, name, vec![samples], wave_rate(header), looped, keep_audio, muted);
+    (res, Some(pcm))
+}
+
+/// Returns the banks column of a stored wave: the banks that play it, separated by spaces.
+fn wave_banks(wave: &StoredWave, number: impl Fn(usize) -> usize) -> String {
+    wave.banks.iter().map(|&bank| number(bank).to_string()).collect::<Vec<_>>().join(" ")
+}
+
+/// Writes one stored wave as a WAV of its own channels with its loop, and its manifest row, returning its result.
+fn keep_wave(batch: &mut Batch<'_>, wave: &StoredWave, res: RenderResult, pcm: Option<Pcm>, banks: &str) -> io::Result<RenderResult> {
+    if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
+        let file = format!("{:03}.wav", wave.index);
+        batch.write(&file, &wav::encode(&pcm.interleaved(), pcm.channels.len() as u16, pcm.rate, wav_loops(pcm.loop_marks)))?;
+    }
+    let kind = format!("{} {} Hz", wave.encoding, wave.rate);
+    let name = res.name.clone();
+    batch.row(manifest_row(&res, &name, &kind, banks, None), res.status);
+    Ok(res)
+}
+
+/// Writes the waves of one SDAT wave archive as stored, one mono WAV each, all of them or only the positions given.
+pub fn rip_wave_archive(
+    sdat: &Sdat,
+    war: usize,
+    only: Option<&[usize]>,
+    out_root: &Path,
+    format: AudioFormat,
+    progress: &mut dyn FnMut(usize, usize, &RenderResult),
+    should_cancel: &mut dyn FnMut() -> bool,
+) -> io::Result<Summary> {
+    let name = sdat.wave_archives.get(war).and_then(|archive| archive.name.clone()).unwrap_or_else(|| format!("SWAR_{war}"));
+    let waves: Vec<StoredWave> = sdat_waves(sdat, war).into_iter().filter(|wave| only.is_none_or(|wanted| wanted.contains(&wave.index))).collect();
+    let total = waves.len();
+    let mut batch = Batch::open(out_root.join("SWAR").join(sanitize(&format!("{war:03}_{name}"))), format, progress, should_cancel)?;
+    run_entries(&mut batch, waves, |batch, wave| {
+        let (res, pcm) = render_sdat_wave(sdat, war, wave.index, false, None);
+        let banks = wave_banks(&wave, |bank| bank);
+        keep_wave(batch, &wave, res, pcm, &banks)
+    })?;
+    batch.finish(format!("SWAR {war}"), name, total, None)
+}
+
+/// Writes the samples one SDFD block stores, one mono WAV each, all of them or only the positions given.
+///
+/// The bank column numbers each bank as the driver selects it: as is in the common block, from 64 in a level block.
+pub fn rip_sdfd_samples(
+    archive: &SdfdArchive,
+    block: usize,
+    only: Option<&[usize]>,
+    out_root: &Path,
+    format: AudioFormat,
+    progress: &mut dyn FnMut(usize, usize, &RenderResult),
+    should_cancel: &mut dyn FnMut() -> bool,
+) -> io::Result<Summary> {
+    let waves: Vec<StoredWave> =
+        sdfd_waves(archive, block).into_iter().filter(|wave| only.is_none_or(|wanted| wanted.contains(&wave.index))).collect();
+    let total = waves.len();
+    let folder = format!("SAMPLES/{block:03}");
+    let mut batch = Batch::open(out_root.join("SAMPLES").join(format!("{block:03}")), format, progress, should_cancel)?;
+    let level = if block == 0 { 0 } else { usize::from(crate::sdfd::LEVEL_BANKS) };
+    run_entries(&mut batch, waves, |batch, wave| {
+        let name = format!("SAMPLE_{:03}", wave.index);
+        let (res, pcm) = match archive.sample_pcm(block, wave.offset) {
+            Some((samples, rate, start)) => {
+                let looped = loop_to_end(start, samples.len());
+                let (res, pcm) = stored_result(wave.index, name, vec![samples], rate, looped, false, None);
+                (res, Some(pcm))
+            }
+            None => (RenderResult::error(wave.index, &name, String::new(), "unreadable sample".to_string()), None),
+        };
+        let banks = wave_banks(&wave, |bank| level + bank);
+        keep_wave(batch, &wave, res, pcm, &banks)
+    })?;
+    batch.finish(folder.clone(), folder, total, None)
+}
+
+/// The banks and the wave sounds of a 3DS archive that play each wave, keyed by wave archive and wave.
+type CtrWaveUsers = (HashMap<(u32, u32), Vec<usize>>, HashMap<(u32, u32), Vec<usize>>);
+
+/// Returns which banks list each wave in their wave table and which wave sounds play it.
+fn ctr_wave_users(archive: &CtrArchive) -> CtrWaveUsers {
+    let mut banks: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let mut sounds: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let (Some(csar), Some(ctx)) = (archive.csar.as_ref(), archive.ctx.as_ref()) else { return (banks, sounds) };
+    for (item, (file_id, _)) in csar.banks.iter().enumerate() {
+        // a bank each group archive holds its own copy of plays the waves of every copy
+        let copies = ctx.file_copies(*file_id).into_iter().filter_map(|blob| crate::ctr::cbnk::Cbnk::parse(blob).ok());
+        let played: BTreeSet<(u32, u32)> = copies.flat_map(|bank| bank.waves).collect();
+        for key in played {
+            banks.entry(key).or_default().push(item);
+        }
+    }
+    for sound in csar.sounds.iter().filter(|sound| sound.kind == "wave") {
+        let mut played: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for data in ctx.file_copies(sound.file_id) {
+            let Ok(cwsd) = crate::ctr::cwsd::Cwsd::parse(data) else { continue };
+            let Some(Some(item)) = cwsd.items.get(sound.wsd_index as usize) else { continue };
+            played.extend(item.notes.iter().flatten().filter_map(|note| cwsd.waves.get(note.wave_index as usize).copied()));
+        }
+        for key in played {
+            sounds.entry(key).or_default().push(sound.index);
+        }
+    }
+    (banks, sounds)
+}
+
+/// Returns the bytes of one wave archive of a 3DS archive, None when the slot or its file is missing.
+fn ctr_war_bytes(archive: &CtrArchive, war: usize) -> Option<&[u8]> {
+    let file_id = *archive.csar.as_ref()?.wars.get(war)?;
+    archive.ctx.as_ref()?.file_bytes(file_id, "war").ok()
+}
+
+/// Returns every wave of one 3DS wave archive as the archive stores it, empty for a missing slot.
+pub fn ctr_waves(archive: &CtrArchive, war: usize) -> Vec<StoredWave> {
+    let Some(data) = ctr_war_bytes(archive, war) else { return Vec::new() };
+    let Ok(blobs) = crate::ctr::cwave::parse_cwar(data) else { return Vec::new() };
+    let (banks, sounds) = ctr_wave_users(archive);
+    blobs
+        .iter()
+        .enumerate()
+        .map(|(index, blob)| {
+            let key = (war as u32, index as u32);
+            let offset = blob.as_ptr() as usize - data.as_ptr() as usize;
+            let info = crate::ctr::cwave::CwavInfo::parse(blob).ok();
+            StoredWave {
+                index,
+                offset,
+                encoding: info.as_ref().map_or("unreadable", |info| info.encoding()),
+                channels: info.as_ref().map_or(0, |info| info.channels.len()),
+                rate: info.as_ref().map_or(0, |info| info.rate),
+                frames: info.as_ref().map_or(0, |info| info.loop_end as usize),
+                loop_start: info.as_ref().and_then(|info| info.looping.then_some(info.loop_start as usize)),
+                banks: banks.get(&key).cloned().unwrap_or_default(),
+                sounds: sounds.get(&key).cloned().unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+/// Decodes one wave of a 3DS wave archive at its own rate, its channels as stored.
+pub fn render_ctr_wave(archive: &CtrArchive, war: usize, wave: usize, keep_audio: bool, muted: Option<&[bool]>) -> (RenderResult, Option<Pcm>) {
+    let name = format!("WAVE_{wave:03}");
+    let Some(data) = ctr_war_bytes(archive, war) else {
+        return (RenderResult::error(wave, &name, String::new(), "no wave archive in this slot".to_string()), None);
+    };
+    let blobs = crate::ctr::cwave::parse_cwar(data).unwrap_or_default();
+    let Some(blob) = blobs.get(wave) else { return (RenderResult::error(wave, &name, String::new(), "no such wave".to_string()), None) };
+    match crate::ctr::cwave::CwavInfo::decode(blob) {
+        Ok((info, channels)) => {
+            let looped = info.looping.then_some((info.loop_start as usize, info.loop_end as usize));
+            let (res, pcm) = stored_result(wave, name, channels, info.rate, looped, keep_audio, muted);
+            (res, Some(pcm))
+        }
+        Err(error) => (RenderResult::error(wave, &name, String::new(), format!("unreadable wave: {error}")), None),
+    }
+}
+
+/// Writes the waves of one 3DS wave archive as stored, one WAV each, all of them or only the positions given.
+pub fn rip_ctr_war(
+    archive: &CtrArchive,
+    war: usize,
+    only: Option<&[usize]>,
+    out_root: &Path,
+    format: AudioFormat,
+    progress: &mut dyn FnMut(usize, usize, &RenderResult),
+    should_cancel: &mut dyn FnMut() -> bool,
+) -> io::Result<Summary> {
+    let name = format!("WAR_{war:03}");
+    let waves: Vec<StoredWave> = ctr_waves(archive, war).into_iter().filter(|wave| only.is_none_or(|wanted| wanted.contains(&wave.index))).collect();
+    let total = waves.len();
+    let mut batch = Batch::open(out_root.join("CWAR").join(&name), format, progress, should_cancel)?;
+    run_entries(&mut batch, waves, |batch, wave| {
+        let (res, pcm) = render_ctr_wave(archive, war, wave.index, false, None);
+        let banks = wave_banks(&wave, |bank| bank);
+        keep_wave(batch, &wave, res, pcm, &banks)
+    })?;
+    batch.finish(format!("CWAR {war}"), name, total, None)
+}
+
+/// Returns the name of the encoding of a DSE sample from its format number.
+fn dse_encoding(format: u16) -> &'static str {
+    match format {
+        0x000 => "PCM8",
+        0x100 => "PCM16",
+        0x200 => "IMA-ADPCM",
+        _ => "unknown",
+    }
+}
+
+/// Returns the frames a DSE sample's stored bytes decode to, zero for a format the engine does not decode.
+fn dse_frames(sample: &crate::dse::swdl::Sample) -> usize {
+    match sample.format {
+        // the header's sample, then two samples a byte after the header word
+        0x200 if sample.raw_len >= 4 => (sample.raw_len - 4) * 2 + 1,
+        0x100 => sample.raw_len / 2,
+        _ => 0,
+    }
+}
+
+/// Returns every sample of one DSE sample bank as the bank stores it, by sample id, empty for a preset bank.
+pub fn dse_waves(archive: &DseArchive, bank: usize) -> Vec<StoredWave> {
+    archive
+        .stored_samples(bank)
+        .into_iter()
+        .map(|(sample, presets)| StoredWave {
+            index: usize::from(sample.id),
+            offset: sample.raw_pos as usize,
+            encoding: dse_encoding(sample.format),
+            channels: 1,
+            rate: sample.sample_rate,
+            frames: dse_frames(sample),
+            loop_start: (sample.loop_enabled && sample.loop_len > 0).then_some(sample.loop_beg as usize),
+            banks: presets,
+            sounds: Vec::new(),
+        })
+        .collect()
+}
+
+/// Decodes one sample of a DSE sample bank at its own rate, as the bank stores it.
+pub fn render_dse_wave(archive: &DseArchive, bank: usize, id: usize, keep_audio: bool, muted: Option<&[bool]>) -> (RenderResult, Option<Pcm>) {
+    let name = format!("SAMPLE_{id:03}");
+    let Some(stored) = archive.banks.get(bank).filter(|stored| stored.is_sample_bank) else {
+        return (RenderResult::error(id, &name, String::new(), "no sample bank in this slot".to_string()), None);
+    };
+    let Some(sample) = stored.samples.iter().find(|sample| usize::from(sample.id) == id) else {
+        return (RenderResult::error(id, &name, String::new(), "no such sample".to_string()), None);
+    };
+    if dse_frames(sample) == 0 {
+        let reason = format!("{} samples are not decoded", dse_encoding(sample.format));
+        return (RenderResult::error(id, &name, String::new(), reason), None);
+    }
+    let samples = stored.sample_pcm(sample);
+    // the engine loops between the loop start and its end, which may stop short of the last decoded frame
+    let looped = (sample.loop_enabled && sample.loop_len > 0).then_some((sample.loop_beg as usize, (sample.loop_beg + sample.loop_len) as usize));
+    let (res, pcm) = stored_result(id, name, vec![samples], sample.sample_rate, looped, keep_audio, muted);
+    (res, Some(pcm))
+}
+
+/// Writes the samples of one DSE sample bank as stored, one mono WAV each, all of them or only the sample ids given.
+///
+/// The bank column names the preset banks that play each sample.
+pub fn rip_dse_samples(
+    archive: &DseArchive,
+    bank: usize,
+    only: Option<&[usize]>,
+    out_root: &Path,
+    format: AudioFormat,
+    progress: &mut dyn FnMut(usize, usize, &RenderResult),
+    should_cancel: &mut dyn FnMut() -> bool,
+) -> io::Result<Summary> {
+    let name = archive.bank_display.get(bank).cloned().unwrap_or_else(|| format!("SWDL_{bank}"));
+    let waves: Vec<StoredWave> = dse_waves(archive, bank).into_iter().filter(|wave| only.is_none_or(|wanted| wanted.contains(&wave.index))).collect();
+    let total = waves.len();
+    let mut batch = Batch::open(out_root.join("SWDL").join(sanitize(&name)), format, progress, should_cancel)?;
+    run_entries(&mut batch, waves, |batch, wave| {
+        let (res, pcm) = render_dse_wave(archive, bank, wave.index, false, None);
+        let banks: Vec<&str> = wave.banks.iter().filter_map(|&preset| archive.bank_display.get(preset).map(String::as_str)).collect();
+        keep_wave(batch, &wave, res, pcm, &banks.join(" "))
+    })?;
+    batch.finish(format!("SWDL {name}"), name, total, None)
 }
 
 #[cfg(test)]

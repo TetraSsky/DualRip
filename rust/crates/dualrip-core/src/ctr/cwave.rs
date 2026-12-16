@@ -21,6 +21,44 @@ pub struct Wave {
 impl Wave {
     /// Decodes a CWAV blob into one wave, mixing multichannel down to mono.
     pub fn parse(data: &[u8]) -> Result<Wave, Error> {
+        let (info, mut channels) = CwavInfo::decode(data)?;
+        let samples = if channels.len() == 1 {
+            channels.pop().unwrap_or_default()
+        } else {
+            let length = channels.first().map(|c| c.len()).unwrap_or(0);
+            (0..length)
+                .map(|index| {
+                    let sum: i32 = channels.iter().map(|c| i32::from(c.get(index).copied().unwrap_or(0))).sum();
+                    sum.div_euclid(channels.len() as i32) as i16
+                })
+                .collect()
+        };
+        Ok(Wave { rate: info.rate, looping: info.looping, loop_start: info.loop_start, loop_end: info.loop_end, samples })
+    }
+}
+
+/// The header of one CWAV: how its samples are stored, its rate, its loop and where each channel lies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CwavInfo {
+    /// Codec id: 0 PCM8, 1 PCM16, 2 DSP-ADPCM.
+    pub codec: u8,
+    /// Whether the wave loops.
+    pub looping: bool,
+    /// Sample rate in Hz.
+    pub rate: u32,
+    /// Loop start in frames.
+    pub loop_start: u32,
+    /// End of the wave in frames, the loop's end too.
+    pub loop_end: u32,
+    /// Offset of each channel's record in the blob.
+    pub channels: Vec<usize>,
+    /// Offset of the DATA block in the blob.
+    data_off: usize,
+}
+
+impl CwavInfo {
+    /// Reads the header of a CWAV blob without decoding its samples.
+    pub fn parse(data: &[u8]) -> Result<CwavInfo, Error> {
         if data.get(0..4) != Some(b"CWAV") {
             return Err(Error::NotCtr);
         }
@@ -35,13 +73,33 @@ impl Wave {
         let loop_end = crate::ctr::csar::u32_at(data, info + 0x14).ok_or(Error::Truncated)?;
         let table = info + 0x1C;
         let count = crate::ctr::csar::u32_at(data, table).ok_or(Error::Truncated)? as usize;
-        let mut channels: Vec<Vec<i16>> = Vec::new();
+        let mut channels = Vec::with_capacity(count);
         for index in 0..count {
             let (_, channel_offset) = crate::ctr::csar::read_ref(data, table + 4 + index * 8).ok_or(Error::Truncated)?;
-            let channel = (table as i64 + i64::from(channel_offset)) as usize;
+            channels.push((table as i64 + i64::from(channel_offset)) as usize);
+        }
+        Ok(CwavInfo { codec, looping, rate, loop_start, loop_end, channels, data_off })
+    }
+
+    /// Returns the name of the codec the samples are stored with.
+    pub fn encoding(&self) -> &'static str {
+        match self.codec {
+            CODEC_PCM8 => "PCM8",
+            CODEC_PCM16 => "PCM16",
+            CODEC_DSP_ADPCM => "DSP-ADPCM",
+            _ => "unknown",
+        }
+    }
+
+    /// Decodes every channel of a CWAV blob as it stores them, with its header.
+    pub fn decode(data: &[u8]) -> Result<(CwavInfo, Vec<Vec<i16>>), Error> {
+        let info = CwavInfo::parse(data)?;
+        let loop_end = info.loop_end;
+        let mut channels: Vec<Vec<i16>> = Vec::with_capacity(info.channels.len());
+        for &channel in &info.channels {
             let (_, sample_offset) = crate::ctr::csar::read_ref(data, channel).ok_or(Error::Truncated)?;
-            let sample_at = data_off + 8 + sample_offset.max(0) as usize;
-            let samples = match codec {
+            let sample_at = info.data_off + 8 + sample_offset.max(0) as usize;
+            let samples = match info.codec {
                 CODEC_DSP_ADPCM => {
                     let (reference, codec_offset) = crate::ctr::csar::read_ref(data, channel + 8).ok_or(Error::Truncated)?;
                     if reference != 0x0300 {
@@ -76,18 +134,7 @@ impl Wave {
             };
             channels.push(samples);
         }
-        let samples = if channels.len() == 1 {
-            channels.pop().unwrap_or_default()
-        } else {
-            let length = channels.first().map(|c| c.len()).unwrap_or(0);
-            (0..length)
-                .map(|index| {
-                    let sum: i32 = channels.iter().map(|c| i32::from(c.get(index).copied().unwrap_or(0))).sum();
-                    sum.div_euclid(channels.len() as i32) as i16
-                })
-                .collect()
-        };
-        Ok(Wave { rate, looping, loop_start, loop_end, samples })
+        Ok((info, channels))
     }
 }
 
@@ -157,6 +204,26 @@ mod tests {
         assert!(!wave.looping);
         assert_eq!((wave.loop_start, wave.loop_end), (0, 4));
         assert_eq!(wave.samples, vec![500, -500, 1500, -1500]);
+    }
+
+    #[test]
+    fn a_stereo_wave_keeps_both_channels_as_stored() {
+        let mut data = sample_wave();
+        let table = 0x40 + 0x1C;
+        data[table..table + 4].copy_from_slice(&2u32.to_le_bytes());
+        data[table + 12..table + 14].copy_from_slice(&0x1F00u16.to_le_bytes());
+        data[table + 16..table + 20].copy_from_slice(&((0x90i64 - table as i64) as i32).to_le_bytes());
+        data[0x90..0x92].copy_from_slice(&0x1F00u16.to_le_bytes());
+        data[0x94..0x98].copy_from_slice(&8i32.to_le_bytes());
+        data[0x98..0x9A].copy_from_slice(&0x0300u16.to_le_bytes());
+        for (index, value) in [100i16, 300, -100, -300].iter().enumerate() {
+            let at = 0x190 + index * 2;
+            data[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let (info, channels) = CwavInfo::decode(&data).expect("decoded");
+        assert_eq!((info.encoding(), info.channels.len()), ("PCM16", 2));
+        assert_eq!(channels, vec![vec![500, -500, 1500, -1500], vec![100, 300, -100, -300]]);
+        assert_eq!(Wave::parse(&data).expect("parsed").samples, vec![300, -100, 700, -900]);
     }
 
     #[test]

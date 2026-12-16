@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 from .._core import parse_bank_map
-from .workers import BatchWorker, ChannelExportWorker, layer_label, stream_layers as _stream_layers
+from .workers import BatchWorker, ChannelExportWorker, layer_label, stored_wave_count, stream_layers as _stream_layers
 
 RATES = ('32728', '44100', '48000') # presets, the combo box stays editable
 RATE_MIN, RATE_MAX = 8000, 192000
@@ -66,6 +66,7 @@ def load_settings():
         'boot9': s.value('boot9', '') or '',
         'group': s.value('group', '') or '',
         'group_all': s.value('group_all', False, type=bool),
+        'export_samples': s.value('export_samples', False, type=bool),
         'stream_mode': mode if (mode := s.value('stream_mode')) in STREAM_MODES else next(iter(STREAM_MODES)),
         'export_format': fmt if (fmt := s.value('export_format')) in EXPORT_FORMATS else next(iter(EXPORT_FORMATS)),
         'channels_open': s.value('channels_open', False, type=bool),
@@ -199,16 +200,24 @@ class SettingsDialog(QDialog):
         )
         self.accept()
 
+# export jobs that write waves as their archives store them
+STORED_WAVE_JOBS = ('swar', 'sfpool', 'cwar', 'dswdl')
+
+
 class ExportDialog(QDialog):
     """Confirmation dialog and live log for a batch export."""
 
-    def __init__(self, sdats, jobs, rate, override_map, parent=None):
-        """Builds the export dialog, its option widgets and the plan log for the jobs."""
+    def __init__(self, sdats, jobs, rate, override_map, parent=None, samples_optional=False):
+        """Builds the export dialog, its option widgets and the plan log for the jobs, the stored waves behind a checkbox when optional."""
         super().__init__(parent)
         self.setWindowTitle('Export')
         self.resize(*EXPORT_DIALOG_SIZE)
         self._sdats = sdats
-        self._jobs = jobs
+        self._all_jobs = jobs
+        # stored waves are a choice only when they come with the sounds rather than selected on their own
+        self._samples_optional = samples_optional and any(job[1] in STORED_WAVE_JOBS for job in jobs)
+        self._samples = bool(load_settings().get('export_samples')) or not self._samples_optional
+        self._jobs = self._wanted_jobs()
         self._rate = rate
         self._override = override_map
         self._worker = None
@@ -267,6 +276,10 @@ class ExportDialog(QDialog):
         btns.addWidget(self.btn_cancel)
         lay.addLayout(btns)
 
+    def _wanted_jobs(self):
+        """Returns the jobs to run, the stored-wave ones left out when their option is off."""
+        return [job for job in self._all_jobs if self._samples or job[1] not in STORED_WAVE_JOBS]
+
     def _summary(self):
         """Returns the line counting the files the export writes."""
         total = sum(self._job_size(sk, kind, ident, sel, layers, self._mode) for sk, kind, ident, sel, layers in self._jobs)
@@ -290,6 +303,12 @@ class ExportDialog(QDialog):
         self.chk_groups.toggled.connect(self._groups_toggled)
         lay.addWidget(self.chk_groups)
 
+        self.chk_samples = QCheckBox('Raw samples: also write every wave as its archive stores it, before pitch, volume and envelope')
+        self.chk_samples.setChecked(self._samples)
+        self.chk_samples.toggled.connect(self._samples_toggled)
+        self.chk_samples.setVisible(self._samples_optional)
+        lay.addWidget(self.chk_samples)
+
     def _sdat(self, sk):
         """Return the SdatFile stored under key sk."""
         return self._sdats[sk][1]
@@ -311,6 +330,8 @@ class ExportDialog(QDialog):
             return len(sel) if sel is not None else len(self._all_seq_ids(sk))
         if kind == 'strm':
             return len(sel) if sel is not None else len(self._all_strm_ids(sk))
+        if kind in STORED_WAVE_JOBS:
+            return stored_wave_count(sdat, kind, ident, sel)
         if kind == 'carc':
             members = sdat.folders[ident]
             if sel is not None:
@@ -368,6 +389,21 @@ class ExportDialog(QDialog):
                     self.log.appendPlainText(f'[{sdat_label}] SSEQ (music) - {len(ids)} sequences:')
                     for sid in ids:
                         self.log.appendPlainText(f'[{sid:3d}] {seq_names.get(sid, sid)}')
+            elif kind in STORED_WAVE_JOBS:
+                count = stored_wave_count(sdat, kind, ident, None)
+                if kind == 'swar':
+                    title = next((f'{ident:03d} {name}' for wid, name, _c in sdat.wave_archive_list if wid == ident), f'{ident:03d}')
+                    title = f'SWAR {title}'
+                elif kind == 'cwar':
+                    title = f'CWAR WAR_{ident:03d}'
+                elif kind == 'dswdl':
+                    title = f'SWDL {sdat.display.get(ident, ident)}'
+                else:
+                    title = f'SAMPLES {ident:03d}'
+                if sel is None:
+                    self.log.appendPlainText(f'[{sdat_label}] {title} (raw samples) - all {count} waves')
+                else:
+                    self.log.appendPlainText(f'[{sdat_label}] {title} (raw samples) - {len(sel)} waves: {", ".join(str(k) for k in sorted(sel))}')
             elif kind == 'strm':
                 strm_names = {sid: name for sid, name, _v in sdat.stream_list}
                 ids = sorted(sel) if sel is not None else self._all_strm_ids(sk)
@@ -396,6 +432,15 @@ class ExportDialog(QDialog):
     def _groups_toggled(self, checked):
         """Save the group variant option."""
         save_settings({'group_all': bool(checked)})
+
+    def _samples_toggled(self, checked):
+        """Saves the stored-wave option and updates the item count and the plan."""
+        self._samples = bool(checked)
+        save_settings({'export_samples': self._samples})
+        self._jobs = self._wanted_jobs()
+        self.lbl_summary.setText(self._summary())
+        self.log.clear()
+        self._plan()
 
     def _mode_changed(self, *_):
         """Update the item count and the plan for the selected stream mode."""
@@ -433,6 +478,7 @@ class ExportDialog(QDialog):
         """Freezes the options while the export runs."""
         self.cb_mode.setEnabled(False)
         self.chk_groups.setEnabled(False)
+        self.chk_samples.setEnabled(False)
 
     def _new_worker(self, out):
         """Returns the worker writing the batch to the output folder."""

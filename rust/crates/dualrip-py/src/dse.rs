@@ -145,6 +145,12 @@ impl DseArchive {
         Ok(dict)
     }
 
+    /// Returns the member key of every bank, presets and sample banks alike, by bank index.
+    #[getter]
+    fn bank_keys(&self) -> Vec<String> {
+        self.inner.bank_keys.clone()
+    }
+
     /// Returns the display name of every member, by member key.
     #[getter]
     fn display<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

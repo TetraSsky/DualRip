@@ -60,6 +60,13 @@ from .._core import (
     sequence_variants,
     render_sdfd_one,
     render_sdfd_sample,
+    render_sdat_wave,
+    render_ctr_wave,
+    render_dse_wave,
+    ctr_waves,
+    dse_waves,
+    sdat_waves,
+    sdfd_waves,
     parse_bank_map,
 )
 from . import audio
@@ -150,6 +157,33 @@ def sdfd_sample_format(fmt, rate):
     return f'{SDFD_FORMAT.get(fmt, fmt)}, 1 ch, {rate} Hz'
 
 
+def stored_wave_format(wave):
+    """Returns the codec, channel count and rate of a stored wave."""
+    return f'{wave.encoding}, {wave.channels} ch, {wave.rate} Hz'
+
+
+def stored_wave_unused(wave, players='bank'):
+    """Returns the text saying nothing of the given kind plays a stored wave, empty when something does."""
+    return '' if wave.banks or wave.sounds else f'in no {players}'
+
+
+def stored_wave_info(wave, players='bank'):
+    """Returns the codec, channel count and rate of a stored wave, with its loop and whether nothing plays it."""
+    text = stored_wave_format(wave)
+    if wave.loop_start is not None:
+        text += ', loop'
+    unused = stored_wave_unused(wave, players)
+    return f'{text}, {unused}' if unused else text
+
+
+# export job of each wave archive or sample pool kind and of the waves under it
+WAVE_JOBS = {'war': 'swar', 'swav': 'swar', 'sfpool': 'sfpool', 'sfsmp': 'sfpool', 'cwarv': 'cwar', 'cwav': 'cwar', 'dbank': 'dswdl', 'dsmp': 'dswdl'}
+# what plays a 3DS wave: an instrument of a bank or a wave sound
+CTR_WAVE_PLAYERS = 'bank or wave sound'
+# what plays a DSE sample: a program of a preset bank
+DSE_SAMPLE_PLAYERS = 'preset'
+
+
 def counted(count, noun):
     """Returns a count with its noun, singular for one."""
     return f'{count} {noun[:-1] if count == 1 and noun.endswith("s") else noun}'
@@ -167,8 +201,8 @@ TREE_COL_ID = 46
 STATUSBAR_MSG_LEFT = 6
 RECENT_MAX = 8
 
-# nds kinds: 'sdat' | 'cat' | 'seqcat' | 'arc' | 'entry' | 'seq' | 'bank' | 'war'
-# 3ds kinds: 'csar' | 'carc' | 'centry' | 'cstrmlayer' | 'cstrmcat' | 'ctable' | 'cbank' | 'cwarv'
+# nds kinds: 'sdat' | 'cat' | 'seqcat' | 'arc' | 'entry' | 'seq' | 'bank' | 'war' | 'swav'
+# 3ds kinds: 'csar' | 'carc' | 'centry' | 'cstrmlayer' | 'cstrmcat' | 'ctable' | 'cbank' | 'cwarv' | 'cwav'
 ROLE_KIND = Qt.UserRole
 ROLE_ARC = Qt.UserRole + 1
 ROLE_INDEX = Qt.UserRole + 2
@@ -930,10 +964,21 @@ class MainWindow(QMainWindow):
             cat_war.setData(0, ROLE_KIND, 'cat')
             _set_sdat(cat_war)
             for wid, name, cnt in wars:
-                it = QTreeWidgetItem([name, str(wid), f'{cnt} waves'])
+                waves = sdat_waves(sdat, wid)
+                lonely = sum(1 for w in waves if not w.banks)
+                it = QTreeWidgetItem([name, str(wid), f'{cnt} waves' + (f', {lonely} in no bank' if lonely else '')])
                 it.setData(0, ROLE_KIND, 'war')
                 it.setData(0, ROLE_INDEX, wid)
                 _set_sdat(it)
+                # each wave as the archive stores it, before any instrument's pitch, volume or envelope
+                for w in waves:
+                    child = QTreeWidgetItem([f'WAVE_{w.index:03d}', str(w.index), stored_wave_info(w)])
+                    child.setData(0, ROLE_KIND, 'swav')
+                    child.setData(0, ROLE_INDEX, wid)
+                    child.setData(0, ROLE_LAYER, w.index)
+                    child.setData(0, ROLE_ARC, w)
+                    _set_sdat(child)
+                    it.addChild(child)
                 cat_war.addChild(it)
             sdat_root.addChild(cat_war)
 
@@ -1127,10 +1172,22 @@ class MainWindow(QMainWindow):
             cat_war.setData(0, ROLE_KIND, 'cat')
             cat_war.setData(0, ROLE_SDAT, sdat_key)
             for i, _file_id in enumerate(wars):
-                it = QTreeWidgetItem([f'WAR_{i:03d}', str(i), war_info(i)])
+                waves = ctr_waves(arch, i)
+                lonely = sum(1 for w in waves if stored_wave_unused(w))
+                info = war_info(i)
+                it = QTreeWidgetItem([f'WAR_{i:03d}', str(i), info + (f', {lonely} in no {CTR_WAVE_PLAYERS}' if info and lonely else '')])
                 it.setData(0, ROLE_KIND, 'cwarv')
                 it.setData(0, ROLE_INDEX, i)
                 it.setData(0, ROLE_SDAT, sdat_key)
+                # each wave as the archive stores it, before any instrument's pitch, volume or envelope
+                for w in waves:
+                    child = QTreeWidgetItem([f'WAVE_{w.index:03d}', str(w.index), stored_wave_info(w, CTR_WAVE_PLAYERS)])
+                    child.setData(0, ROLE_KIND, 'cwav')
+                    child.setData(0, ROLE_INDEX, i)
+                    child.setData(0, ROLE_LAYER, w.index)
+                    child.setData(0, ROLE_ARC, w)
+                    child.setData(0, ROLE_SDAT, sdat_key)
+                    it.addChild(child)
                 cat_war.addChild(it)
             root.addChild(cat_war)
 
@@ -1261,6 +1318,29 @@ class MainWindow(QMainWindow):
                 node.addChild(bank_item)
             cat_bank.addChild(node)
         root.addChild(cat_bank)
+        # every sample a block stores, those no instrument plays included
+        pools = [(block, sdfd_waves(arch, block)) for block, *_rest in blocks]
+        pools = [(block, waves) for block, waves in pools if waves]
+        if pools:
+            cat_smp = QTreeWidgetItem(['Samples (SDFD)', '', f'{len(pools)}'])
+            cat_smp.setData(0, ROLE_KIND, 'cat')
+            cat_smp.setData(0, ROLE_SDAT, sdat_key)
+            for block, waves in pools:
+                lonely = sum(1 for w in waves if not w.banks)
+                node = QTreeWidgetItem([sdfd_block_name(block), f'{block:03d}', counted(len(waves), 'samples') + (f', {lonely} in no bank' if lonely else '')])
+                node.setData(0, ROLE_KIND, 'sfpool')
+                node.setData(0, ROLE_INDEX, block)
+                node.setData(0, ROLE_SDAT, sdat_key)
+                for w in waves:
+                    child = QTreeWidgetItem([f'SAMPLE_{w.index:03d}', str(w.index), stored_wave_info(w)])
+                    child.setData(0, ROLE_KIND, 'sfsmp')
+                    child.setData(0, ROLE_INDEX, block)
+                    child.setData(0, ROLE_LAYER, w.offset)
+                    child.setData(0, ROLE_ARC, w)
+                    child.setData(0, ROLE_SDAT, sdat_key)
+                    node.addChild(child)
+                cat_smp.addChild(node)
+            root.addChild(cat_smp)
         c = arch.counts()
         root.setText(2, f'{c["music"]} music sequences, {c["jingle"]} jingles, {c["sfx"]} sound effects, {len(blocks)} blocks')
         self.tree.addTopLevelItem(root)
@@ -1302,10 +1382,21 @@ class MainWindow(QMainWindow):
         cat_bank.setData(0, ROLE_SDAT, sdat_key)
         display = arch.display
         for key, count in sorted(arch.sample_banks.items(), key=lambda kv: display.get(kv[0], kv[0])):
-            it = QTreeWidgetItem([display.get(key, key), '', f'{count} samples'])
+            samples = dse_waves(arch, key)
+            lonely = sum(1 for w in samples if stored_wave_unused(w))
+            it = QTreeWidgetItem([display.get(key, key), '', f'{count} samples' + (f', {lonely} in no {DSE_SAMPLE_PLAYERS}' if lonely else '')])
             it.setData(0, ROLE_KIND, 'dbank')
             it.setData(0, ROLE_ARC, key)
             it.setData(0, ROLE_SDAT, sdat_key)
+            # each sample as the bank stores it, before any program's pitch, volume or envelope
+            for w in samples:
+                child = QTreeWidgetItem([f'SAMPLE_{w.index:03d}', str(w.index), stored_wave_info(w, DSE_SAMPLE_PLAYERS)])
+                child.setData(0, ROLE_KIND, 'dsmp')
+                child.setData(0, ROLE_ARC, key)
+                child.setData(0, ROLE_LAYER, w.index)
+                child.setData(0, ROLE_INDEX, w)
+                child.setData(0, ROLE_SDAT, sdat_key)
+                it.addChild(child)
             cat_bank.addChild(it)
         root.addChild(cat_bank)
 
@@ -1508,8 +1599,12 @@ class MainWindow(QMainWindow):
         if sentry is not None:
             return (self._generation, sk, 'sbin', sentry.file, sentry.index)
         it = self.tree.currentItem()
-        if it is not None and it.data(0, ROLE_KIND) == 'sfinst' and it.data(0, ROLE_LAYER) is not None:
+        if it is not None and it.data(0, ROLE_KIND) in ('sfinst', 'sfsmp') and it.data(0, ROLE_LAYER) is not None:
             return (self._generation, self._sdat_key_for(it), 'sdfdsample', it.data(0, ROLE_INDEX), it.data(0, ROLE_LAYER))
+        if it is not None and it.data(0, ROLE_KIND) in ('swav', 'cwav'):
+            return (self._generation, self._sdat_key_for(it), it.data(0, ROLE_KIND), it.data(0, ROLE_INDEX), it.data(0, ROLE_LAYER))
+        if it is not None and it.data(0, ROLE_KIND) == 'dsmp':
+            return (self._generation, self._sdat_key_for(it), 'dsmp', it.data(0, ROLE_ARC), it.data(0, ROLE_LAYER))
         _sd, sk, stream_id, _nm = self._current_stream()
         if stream_id is not None:
             return self._strm_cache_key(sk, stream_id)
@@ -1524,7 +1619,7 @@ class MainWindow(QMainWindow):
         kind = it.data(0, ROLE_KIND)
         # a sound listed with its variants or mixes plays through them, the first being the whole sound
         listing = self._is_listing(it)
-        self.player.setVisible(not listing and kind in ('entry', 'seq', 'centry', 'cstrmlayer', 'dseq', 'strm', 'sfsnd', 'sfvar', 'sfinst', 'sbent'))
+        self.player.setVisible(not listing and kind in ('entry', 'seq', 'centry', 'cstrmlayer', 'dseq', 'strm', 'sfsnd', 'sfvar', 'sfinst', 'sfsmp', 'swav', 'cwav', 'dsmp', 'sbent'))
         self._configure_channels(None if listing else kind)
         self._follow_audio()
         if kind in ('entry', 'seq') and isinstance(sdat, SdatFile):
@@ -1706,6 +1801,19 @@ class MainWindow(QMainWindow):
             count = it.text(2).split(',')[0] # the tree text may carry an unused-slot suffix
             self.lbl_where.setText(f'{count} {DSE_COLLECTION_NOUN.get(folder, "sounds")}')
             self.lbl_status.setText(f'from {arch.label}')
+        elif kind == 'dsmp':
+            arch = self._sdat_for(it)
+            wave = it.data(0, ROLE_INDEX)
+            key = it.data(0, ROLE_ARC)
+            display = arch.display
+            keys = arch.bank_keys
+            self.lbl_name.setText(it.text(0))
+            self.lbl_kind.setText('Sample (SWDL), as stored')
+            self.lbl_where.setText(f'sample bank {display.get(key, key)}, sample {wave.index}, offset {wave.offset:#x}')
+            presets = [display.get(keys[b], keys[b]) for b in wave.banks if b < len(keys)]
+            self.lbl_bank.setText(', '.join(presets) or stored_wave_unused(wave, DSE_SAMPLE_PLAYERS))
+            self.lbl_format.setText(stored_wave_format(wave))
+            self._show_render(self._cache.get(self._current_key()))
         elif kind in ('dbank', 'dpre'):
             arch = self._sdat_for(it)
             tables = arch.sample_banks if kind == 'dbank' else arch.presets
@@ -1789,6 +1897,49 @@ class MainWindow(QMainWindow):
         elif kind == 'bank':
             if sdat is not None:
                 self._fill_sdat_bank(self.info, sdat, it.data(0, ROLE_INDEX))
+        elif kind == 'swav':
+            wave = it.data(0, ROLE_ARC)
+            war = it.data(0, ROLE_INDEX)
+            war_name = it.parent().text(0) if it.parent() is not None else f'SWAR_{war}'
+            self.lbl_name.setText(it.text(0))
+            self.lbl_kind.setText('Wave (SWAR), as stored')
+            self.lbl_where.setText(f'wave archive {war} {war_name}, wave {wave.index}')
+            names = {bid: name for bid, name, _w in sdat.bank_list}
+            self.lbl_bank.setText(', '.join(f'{b} {names.get(b) or ""}'.strip() for b in wave.banks) or 'in no bank')
+            shown_banks = [lambda p, b=b: self._fill_sdat_bank(p, sdat, b) for b in wave.banks]
+            self.lbl_format.setText(stored_wave_format(wave))
+            self._show_render(self._cache.get(self._current_key()))
+        elif kind == 'cwav':
+            arch = self._sdat_for(it)
+            wave = it.data(0, ROLE_ARC)
+            war = it.data(0, ROLE_INDEX)
+            self.lbl_name.setText(it.text(0))
+            self.lbl_kind.setText('Wave (CWAR), as stored')
+            self.lbl_where.setText(f'wave archive {war} WAR_{war:03d}, wave {wave.index}')
+            names = {s.index: s.name for s in arch.sounds}
+            users = [f'{b} {arch.banks[b][1] or f"BANK_{b}"}' for b in wave.banks if b < len(arch.banks)]
+            users += [f'wave sound {names.get(s) or s}' for s in wave.sounds]
+            self.lbl_bank.setText(', '.join(users) or stored_wave_unused(wave, CTR_WAVE_PLAYERS))
+            shown_banks = [lambda p, b=b: self._fill_ctr_bank(p, arch, b) for b in wave.banks]
+            self.lbl_format.setText(stored_wave_format(wave))
+            self._show_render(self._cache.get(self._current_key()))
+        elif kind == 'sfpool':
+            self.lbl_name.setText(it.text(0))
+            self.lbl_kind.setText('Sample pool (SDFD)')
+            self.lbl_where.setText(f'block {it.data(0, ROLE_INDEX):03d}')
+            self.lbl_status.setText(it.text(2))
+        elif kind == 'sfsmp':
+            arch = self._sdat_for(it)
+            wave = it.data(0, ROLE_ARC)
+            block = it.data(0, ROLE_INDEX)
+            numbers = [sdfd_bank_number(block, b) for b in wave.banks]
+            self.lbl_name.setText(it.text(0))
+            self.lbl_kind.setText('Sample (SDFD), as stored')
+            self.lbl_where.setText(f'block {block:03d} {sdfd_block_name(block)} [{wave.index}], offset {wave.offset:#x}')
+            self.lbl_bank.setText(', '.join(f'{n} BANK_{n}' for n in numbers) or 'in no bank')
+            shown_banks = [lambda p, n=n, b=b: self._fill_sdfd_bank(p, arch, n, block, b) for n, b in zip(numbers, wave.banks)]
+            self.lbl_format.setText(stored_wave_format(wave))
+            self._show_render(self._cache.get(self._current_key()))
         elif kind == 'war':
             self.lbl_name.setText(it.text(0))
             self.lbl_kind.setText('Wave archive (SWAR)')
@@ -2131,6 +2282,26 @@ class MainWindow(QMainWindow):
             self._play_sdfd(bsk, barch, bentry.name, lambda a, ch, f=bentry.file, k=bentry.index: render_sbin_one(a, f, k, channels=ch))
             return
         it = self.tree.currentItem()
+        if it is not None and it.data(0, ROLE_KIND) == 'swav':
+            war, index = it.data(0, ROLE_INDEX), it.data(0, ROLE_LAYER)
+            sk = self._sdat_key_for(it)
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_sdat_wave(a, war, index, channels=ch))
+            return
+        if it is not None and it.data(0, ROLE_KIND) == 'dsmp':
+            key, index = it.data(0, ROLE_ARC), it.data(0, ROLE_LAYER)
+            sk = self._sdat_key_for(it)
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_dse_wave(a, key, index, channels=ch))
+            return
+        if it is not None and it.data(0, ROLE_KIND) == 'cwav':
+            war, index = it.data(0, ROLE_INDEX), it.data(0, ROLE_LAYER)
+            sk = self._sdat_key_for(it)
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_ctr_wave(a, war, index, channels=ch))
+            return
+        if it is not None and it.data(0, ROLE_KIND) == 'sfsmp':
+            block, offset = it.data(0, ROLE_INDEX), it.data(0, ROLE_LAYER)
+            sk = self._sdat_key_for(it)
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_sdfd_sample(a, block, offset, channels=ch))
+            return
         if it is not None and it.data(0, ROLE_KIND) == 'sfinst':
             offset = it.data(0, ROLE_LAYER)
             if offset is None:
@@ -2402,7 +2573,7 @@ class MainWindow(QMainWindow):
             return (0, ('voices',), None) if entry.kind == 'stream' else (0, ('tracks',), entry.tracks)
         if kind in ('sfsnd', 'sfvar'):
             return DS_VOICES, ('voices',), None
-        if kind in ('strm', 'sfinst', 'sbent'):
+        if kind in ('strm', 'sfinst', 'sfsmp', 'swav', 'cwav', 'dsmp', 'sbent'):
             return 0, ('voices',), None
         return None
 
@@ -2586,6 +2757,7 @@ class MainWindow(QMainWindow):
                     'all_strms': False,
                     'layers': {},
                     'containers': set(),
+                    'waves': {},
                 }
             p = per_sdat[sk]
             kind = it.data(0, ROLE_KIND)
@@ -2623,6 +2795,16 @@ class MainWindow(QMainWindow):
                 p['strm'].add(it.data(0, ROLE_INDEX))
             elif kind == 'strmcat':
                 p['all_strms'] = True
+            elif kind in ('war', 'sfpool', 'cwarv', 'dbank'):
+                # a wave archive, a block's samples or a sample bank, every stored wave of it
+                ident = it.data(0, ROLE_ARC) if kind == 'dbank' else it.data(0, ROLE_INDEX)
+                p['waves'][(WAVE_JOBS[kind], ident)] = None
+            elif kind in ('swav', 'sfsmp', 'cwav', 'dsmp'):
+                ident = it.data(0, ROLE_ARC) if kind == 'dsmp' else it.data(0, ROLE_INDEX)
+                key = (WAVE_JOBS[kind], ident)
+                wave = it.data(0, ROLE_INDEX) if kind == 'dsmp' else it.data(0, ROLE_ARC)
+                if key not in p['waves'] or p['waves'][key] is not None:
+                    p['waves'].setdefault(key, set()).add(wave.index)
         jobs = []
         for sk, p in per_sdat.items():
             # 3DS and DSE folders are keyed by name, DS archives by id
@@ -2651,6 +2833,8 @@ class MainWindow(QMainWindow):
                 jobs.append((sk, 'strm', None, None, None))
             elif p['strm']:
                 jobs.append((sk, 'strm', None, p['strm'], None))
+            for (kind, ident), sel in sorted(p['waves'].items(), key=lambda kv: kv[0]):
+                jobs.append((sk, kind, ident, sel, None))
         return jobs
 
     def export_selection(self):
@@ -2672,14 +2856,26 @@ class MainWindow(QMainWindow):
             if isinstance(sdat, SdfdArchive):
                 for folder in sdat.folders:
                     jobs.append((sk, 'sdfd', folder, None, None))
+                for block, *_rest in sdat.blocks:
+                    if sdfd_waves(sdat, block):
+                        jobs.append((sk, 'sfpool', block, None, None))
                 continue
             if isinstance(sdat, DseArchive):
                 for folder in sdat.folders:
                     jobs.append((sk, 'dse', folder, None, None))
+                for key, count in sdat.sample_banks.items():
+                    if count:
+                        jobs.append((sk, 'dswdl', key, None, None))
                 continue
             if isinstance(sdat, CtrArchive):
                 for folder in sdat.folders:
                     jobs.append((sk, 'carc', folder, None, None))
+                for war in range(len(sdat.wars)):
+                    try:
+                        if sdat.war_wave_count(war):
+                            jobs.append((sk, 'cwar', war, None, None))
+                    except (LookupError, ValueError):
+                        pass
                 continue
             for i, _n, _c in sdat.seqarc_list:
                 jobs.append((sk, 'arc', i, None, None))
@@ -2687,13 +2883,15 @@ class MainWindow(QMainWindow):
                 jobs.append((sk, 'seq', None, None, None))
             if sdat.stream_list:
                 jobs.append((sk, 'strm', None, None, None))
-        self._open_export(jobs)
+            for wid, _n, _c in sdat.wave_archive_list:
+                jobs.append((sk, 'swar', wid, None, None))
+        self._open_export(jobs, samples_optional=True)
 
-    def _open_export(self, jobs):
-        """Opens the export dialog for the given jobs."""
+    def _open_export(self, jobs, samples_optional=False):
+        """Opens the export dialog for the given jobs, the stored waves left to a checkbox when optional."""
         self.settings = load_settings()
         self._stop_for_export()
-        dlg = ExportDialog(self._sdats, jobs, self.settings['rate'], self._override_map(), self)
+        dlg = ExportDialog(self._sdats, jobs, self.settings['rate'], self._override_map(), self, samples_optional=samples_optional)
         dlg.exec()
 
     def show_settings(self):

@@ -22,12 +22,13 @@
 - One loop iteration per sound or song, full release envelopes, native rests preserved.
 - Loop points in `manifest.csv` and embedded in the WAV as a `smpl` chunk.
 - Export format set in Settings (or `--format`): WAV, LWAV (the same file under a looping extension), BCWAV or STRM (16-bit PCM, loop in the header), so players that read looping headers can repeat and fade the loop.
-- Sequences whose random draws pick a path or an instrument (a voice line among several, a footstep among five) export one file per way they can play (`NAME_v1.wav`, like the `NAME_c0-1.wav` layers of multi-channel streams), and list each way as a variant `v1`, `v2`... to play on its own. DS and 3DS, on the engine and on the game's own driver alike. Draws that only vary a volume, a pitch or a timing stay random.
+- Sequences whose random draws pick a path or an instrument (a voice line among several, a footstep among five) export one file per way they can play (`NAME_v0.wav`, `NAME_v1.wav`..., like the `NAME_c0-1.wav` layers of multi-channel streams), and list each way as a variant `v0`, `v1`... to play on its own. DS and 3DS, on the engine and on the game's own driver alike. Draws that only vary a volume, a pitch or a timing stay random.
 - Channel oscilloscope under the player (View > Channels, Ctrl+L): one scope per hardware voice or per sequence track, with mute and solo applied in the engine's own mix, and Export channels... writing one file per voice or track with only it in the mix. Every format: DS and 3DS sequences on the engine and on the game's driver, DSE, SDFD, Wwise events, SREQ requests, and streams and samples by file channel.
 - 3DS streams decode bit-exact: BCSTM, and for games without a CSAR archive the MCA streams and the MCA sound effect waves packed in ARC containers. Sequences and wave sounds render through the same raw-export policy as NDS.
 - 3DS games built on Wwise (soundbank version 72 and AKPK packages) open as events, banks and streams; each event renders the way the engine plays it, one file per variant.
 - DS games with SDFD sound data play through the ROM's own ARM7 sound driver, located by the shape of its code: music, jingles and effects by block, with the variants the loaded level and the music branch give them.
 - DS games with sample bank files (a count, an offset table and headed PCM or IMA-ADPCM samples) export each sample, looped where the game's own engine loops it: the decisions are read from the ARM9 program, found by the shape of its code.
+- Raw samples: every wave as its archive stores it, before any instrument's pitch, volume or envelope, listed under each SDAT wave archive (SWAR), under Samples for SDFD sound data, under each DSE sample bank (SWDL) and under each 3DS wave archive (CWAR), played and exported one WAV each with its own channels and its loop (`SWAR/<archive>/000.wav`, `SAMPLES/<block>/000.wav`, `SWDL/<bank>/000.wav`, `CWAR/WAR_000/000.wav`, or `--samples`). Waves nothing plays are listed too, marked "in no bank" (DSE: "in no preset", 3DS: "in no bank or wave sound"): for SDFD the samples are read from the block's own layout, so those no instrument points to are found as well. Capcom SNDB banks (`SNDB/<bank>`), Wwise media (`WBNK/<bank>`, `WPCK/<package>`) and BIN bank entries are already listed as stored, one sound per wave.
 - Multi-channel 3DS streams keep their stereo layers apart: one WAV per layer (`_c0-1`, `_c2-3`, ...), a single multichannel WAV, or both.
 - Every sequenced format (NDS effects and music, 3DS sequences, DSE music and effects) previews live: exact length and loop points first, then synthesis on demand with instant seek.
 
@@ -93,6 +94,7 @@ DualRip-cli --file game.3ds --list
 | `--archive N` | NDS: rip one SSAR archive, or `all` (default when no `--sequence`) |
 | `--sequence N...` | NDS: rip these SSEQ music indices, or `all` (into an `SSEQ/` subfolder) |
 | `--stream N...` | NDS: rip these STRM streams, or `all` (into a `STRM/` subfolder, at each stream's native rate) |
+| `--samples` | Every wave as its archive stores it, one WAV each (SDAT wave archives into `SWAR/`, SDFD blocks into `SAMPLES/`, DSE sample banks into `SWDL/`, 3DS wave archives into `CWAR/`) |
 | `--folder NAME...` | 3DS: rip these CSAR folders (see `--list`), or `all` (default) |
 | `--list` | list archives/folders and exit without ripping |
 | `--rate N` | sample rate (default 44100) |
