@@ -56,6 +56,23 @@ impl DseEntry {
         entry.stream.is_none() && entry.events.is_empty()
     }
 
+    /// Returns the numbers of the tracks that play a note, in order.
+    #[getter]
+    fn tracks(&self) -> Vec<u16> {
+        let mut found: Vec<u16> = self
+            .entry()
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                dualrip_core::dse::smdl::Event::On { track, .. } => Some(u16::from(*track)),
+                _ => None,
+            })
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// Returns the header of a stream, None for other kinds.
     #[getter]
     fn info(&self) -> Option<DseStreamInfo> {

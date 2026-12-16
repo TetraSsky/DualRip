@@ -536,6 +536,12 @@ class _Player:
         with self._lock:
             self._loop = bool(enabled)
 
+    def drop_taps(self):
+        """Forgets the channel taps held so far, those of the sound being replaced."""
+        with self._lock:
+            self._taps = None
+            self._owners = []
+
     def unload(self):
         """Releases the loaded buffer and invalidates pending producers."""
         with self._lock:
@@ -728,6 +734,10 @@ def volume():
 
 def unload():
     _player.unload()
+
+def drop_taps():
+    """Forgets the channel taps held so far, those of the sound being replaced."""
+    _player.drop_taps()
 
 def shutdown():
     """Release the buffer and close the output stream."""

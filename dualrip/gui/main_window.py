@@ -56,6 +56,7 @@ from .._core import (
     render_one,
     render_sbin_one,
     render_strm_one,
+    sequence_tracks,
     sequence_variants,
     render_sdfd_one,
     render_sdfd_sample,
@@ -1525,6 +1526,7 @@ class MainWindow(QMainWindow):
         listing = self._is_listing(it)
         self.player.setVisible(not listing and kind in ('entry', 'seq', 'centry', 'cstrmlayer', 'dseq', 'strm', 'sfsnd', 'sfvar', 'sfinst', 'sbent'))
         self._configure_channels(None if listing else kind)
+        self._follow_audio()
         if kind in ('entry', 'seq') and isinstance(sdat, SdatFile):
             self._offer_track_mixes(sdat, kind, it)
         for lbl in (self.lbl_bank, self.lbl_format, self.lbl_volume, self.lbl_duration, self.lbl_loop, self.lbl_status):
@@ -1946,6 +1948,9 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_loop.setText('none')
         status = f'{res.status}, {res.reason}' if res.reason else res.status
+        if res.status == 'empty':
+            # a sound that plays nothing has no track to show
+            self.channel_panel.set_silent()
         self.lbl_status.setText(status + (f'({res.error})' if res.error else ''))
         if res.bank_label and '->' in res.bank_label:
             self.lbl_bank.setText(self.lbl_bank.text().split('(')[0] + f'(auto: {res.bank_label})')
@@ -2017,8 +2022,14 @@ class MainWindow(QMainWindow):
             return
         super().keyPressEvent(event)
 
+    def _follow_audio(self):
+        """Lets the channel panel draw only while the audio playing is the selected sound's."""
+        key = self.player.loaded_key
+        self.channel_panel.set_live(key is not None and key == self._current_key())
+
     def _on_loaded_changed(self, key):
-        """Bolds the tree row of the track loaded in the player."""
+        """Bolds the tree row of the track loaded in the player and tells the channel panel whose audio plays."""
+        self._follow_audio()
         item = None
         if key is not None:
             base = tuple(key[1:4])
@@ -2354,28 +2365,42 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _channel_layout(self, kind):
-        """Returns the voice count and units of the current sound's channels, None for an item without sound.
+        """Returns the voice count, the units and the track numbers of the current sound's channels, None for an item without sound.
 
-        Sequences show the console's voices, and their tracks when the voices are known to play for them.
-        A sound played from its file shows the file's channels, growing as they are heard.
+        Sequences show the console's voices, and their tracks when the voices are known to play for them, the tracks read from the sequence before it plays.
+        A sound played from its file shows the file's channels, all of them with its first sound.
         """
         if kind in ('entry', 'seq'):
-            return DS_VOICES, BOTH_UNITS
+            sdat, sk, seqarc, entry = self._current_playable()
+            tracks = None
+            if entry is not None and entry.offset is not None:
+                # the notes the sound's bank refuses play nothing, so their tracks get no cell
+                try:
+                    tracks = sdat.entry_tracks(seqarc.blob, entry.offset, self._resolver(sdat, sk, seqarc).resolve(entry))
+                except ValueError:
+                    tracks = sequence_tracks(seqarc.blob, entry.offset)
+            return DS_VOICES, BOTH_UNITS, tracks
         if kind in ('centry', 'cstrmlayer'):
             arch, _sk, sound = self._current_ctr_sound()
             label = arch.kind_label(sound)
             if label == 'seq':
                 # the game's driver ties no voice to a track
-                return CTR_VOICES, ('voices',) if arch.may_use_driver() else BOTH_UNITS
-            return 0, ('voices',)
+                if arch.may_use_driver():
+                    return CTR_VOICES, ('voices',), None
+                try:
+                    tracks = sequence_tracks(arch.sequence_blob(sound), sound.start_offset, True)
+                except (LookupError, ValueError, OSError):
+                    tracks = None
+                return CTR_VOICES, BOTH_UNITS, tracks
+            return 0, ('voices',), None
         if kind == 'dseq':
             _arch, _sk, entry = self._current_dse_sound()
             # the sequencer gives its voices no hardware channel, only tracks
-            return (0, ('voices',)) if entry.kind == 'stream' else (0, ('tracks',))
+            return (0, ('voices',), None) if entry.kind == 'stream' else (0, ('tracks',), entry.tracks)
         if kind in ('sfsnd', 'sfvar'):
-            return DS_VOICES, ('voices',)
+            return DS_VOICES, ('voices',), None
         if kind in ('strm', 'sfinst', 'sbent'):
-            return 0, ('voices',)
+            return 0, ('voices',), None
         return None
 
     def _offer_track_mixes(self, sdat, kind, it):

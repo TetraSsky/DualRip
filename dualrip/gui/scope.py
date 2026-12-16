@@ -203,6 +203,10 @@ class ChannelPanel(QFrame):
         self.setFrameShape(QFrame.StyledPanel)
         self._cells = []
         self._voices = 16
+        # numbers of the sound's tracks when known before it plays, None to learn them as they are heard
+        self._tracks = None
+        # whether the playing audio is the shown sound's, the scopes staying blank otherwise
+        self._live = False
         self._units = [key for key, _ in UNITS]
         self._unit = 'voices'
         lay = QVBoxLayout(self)
@@ -264,9 +268,11 @@ class ChannelPanel(QFrame):
         """Shows or folds the scopes."""
         self.fold.setChecked(opened)
 
-    def configure(self, voices, units):
-        """Sets the voice count of the sound's hardware and the units it offers, clearing the mutes."""
+    def configure(self, voices, units, tracks=None):
+        """Sets the voice count of the sound's hardware, the units it offers and the numbers of its tracks when known, clearing the mutes."""
         self._voices = voices
+        self._tracks = None if tracks is None else sorted(set(tracks))
+        self._live = False
         self._units = list(units)
         for key, button in self.unit_buttons.items():
             button.setVisible(key in self._units and len(self._units) > 1)
@@ -274,7 +280,20 @@ class ChannelPanel(QFrame):
         if self._unit not in self._units:
             self._unit = self._units[0]
             self.unit_buttons.get(self._unit, self.unit_buttons['voices']).setChecked(True)
-        self._rebuild(voices if self._unit == 'voices' else 0)
+        self._rebuild()
+
+    def set_silent(self):
+        """Drops the track cells of a sound found to play nothing."""
+        if self._tracks != []:
+            self._tracks = []
+            if self._unit == 'tracks':
+                self._rebuild()
+
+    def set_live(self, live):
+        """Says whether the playing audio is the shown sound's, so another sound never draws in its cells."""
+        if live != self._live:
+            self._live = live
+            self._refresh()
 
     def set_presets(self, presets):
         """Offers the masks of muted tracks given as (title, mask), hiding the choice when there are none or no tracks."""
@@ -291,8 +310,10 @@ class ChannelPanel(QFrame):
         if self._unit != 'tracks':
             self._unit = 'tracks'
             self.unit_buttons['tracks'].setChecked(True)
-            self._rebuild(0)
-        self._grow(mask.bit_length())
+            self._rebuild()
+        # tracks learnt as they play show the masked ones from the start
+        if self._tracks is None:
+            self._add([t for t in range(16) if mask >> t & 1])
         for cell in self._cells:
             for button, on in ((cell.mute, bool(mask >> cell.index & 1)), (cell.solo, False)):
                 button.blockSignals(True)
@@ -314,10 +335,16 @@ class ChannelPanel(QFrame):
         """Returns the unit and the muted flags of the mix, a None unit while folded."""
         if not self.is_open():
             return None, []
-        solos = [cell.solo.isChecked() for cell in self._cells]
+        # the flags go by channel number, a number without a cell being heard unless a solo is on
+        size = max((cell.index + 1 for cell in self._cells), default=0)
+        solos = [False] * size
+        mutes = [False] * size
+        for cell in self._cells:
+            solos[cell.index] = cell.solo.isChecked()
+            mutes[cell.index] = cell.mute.isChecked()
         if any(solos):
             return self._unit, [not s for s in solos]
-        return self._unit, [cell.mute.isChecked() for cell in self._cells]
+        return self._unit, mutes
 
     def unmute_all(self):
         """Clears every mute and solo."""
@@ -346,23 +373,29 @@ class ChannelPanel(QFrame):
             return
         self._unit = unit
         self.unit_buttons[unit].setChecked(True)
-        self._rebuild(self._voices if unit == 'voices' else 0)
+        self._rebuild()
         self._changed()
 
-    def _rebuild(self, count):
-        """Replaces the cells by count empty ones."""
+    def _rebuild(self):
+        """Replaces the cells by empty ones for the channels known before the sound plays: the voices, or the tracks."""
         for cell in self._cells:
             cell.setParent(None)
             cell.deleteLater()
         self._cells = []
-        self._grow(count)
+        self._add(range(self._voices) if self._unit == 'voices' else self._tracks or [])
 
-    def _grow(self, count):
-        """Adds cells up to count."""
-        while len(self._cells) < count:
-            cell = ChannelCell(len(self._cells), self.body)
+    def _add(self, numbers):
+        """Adds a cell for each channel number that has none, keeping the cells in number order."""
+        known = {cell.index for cell in self._cells}
+        fresh = sorted(set(numbers) - known)
+        if not fresh:
+            return
+        for number in fresh:
+            cell = ChannelCell(number, self.body)
+            cell.set_title(self._name(number, None))
             cell.toggled.connect(self._changed)
             self._cells.append(cell)
+        self._cells.sort(key=lambda cell: cell.index)
         self._place()
 
     def _place(self):
@@ -397,18 +430,23 @@ class ChannelPanel(QFrame):
         return prefix + (f'  {" · ".join(parts)}' if parts else '')
 
     def _refresh(self):
-        """Draws each channel's samples up to the playhead."""
-        found = audio.scope(WINDOW)
+        """Draws each channel's samples up to the playhead, blank while the audio is another sound's."""
+        found = audio.scope(WINDOW) if self._live else None
         if found is None:
             for cell in self._cells:
+                cell.set_title(self._name(cell.index, None))
                 cell.scope.set_samples(None, False)
                 cell.meter.set_level(0.0)
             return
         window, owners = found
-        if len(window) > len(self._cells):
-            self._grow(len(window))
+        # channels known beforehand stay as they are: a file gives all its channels at once, unknown tracks show once they sound
+        if self._unit == 'voices' and self._voices == 0:
+            self._add(range(len(window)))
+        elif self._unit == 'tracks' and self._tracks is None:
+            self._add(k for k in range(len(window)) if window[k].any())
         _unit, muted = self.view()
-        for k, cell in enumerate(self._cells):
+        for cell in self._cells:
+            k = cell.index
             samples = window[k] if k < len(window) else None
             owner = owners[k] if k < len(owners) else None
             cell.set_title(self._name(k, owner))

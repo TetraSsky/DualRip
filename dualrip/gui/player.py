@@ -148,6 +148,8 @@ class PlayerBar(QFrame):
 
     def begin_live(self, key, rate):
         """Prepares the bar for a live music render."""
+        # the previous sound's channels must not show as the new one's before its first block
+        audio.drop_taps()
         self._set_loaded_key(key)
         self._rate = rate
         self.slider.setRange(0, 0)

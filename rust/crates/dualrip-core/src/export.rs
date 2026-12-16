@@ -827,6 +827,40 @@ pub fn render_variants(sdat: &Sdat, blob: &[u8], entry: &SeqEntry, rate: f64, re
     out
 }
 
+/// Returns whether a program of a bank sounds a key, refused as the engine refuses a note-on: no program, an empty slot, a key out of its
+/// ranges or a wave its archives do not hold.
+fn bank_sounds(bank: &[BankEntry], waves: &[usize], program: i32, key: i32) -> bool {
+    let Some(entry) = usize::try_from(program).ok().and_then(|p| bank.get(p)) else { return false };
+    let (record, note) = match entry.record {
+        16 => {
+            let (Some(first), Some(last)) = (entry.notes.first(), entry.notes.last()) else { return false };
+            if key < i32::from(first.low_note) || key > i32::from(last.high_note) {
+                return false;
+            }
+            let Some(note) = entry.notes.get((key - i32::from(first.low_note)) as usize) else { return false };
+            ((note.record & 0xFF) as u8, Some(note))
+        }
+        17 => {
+            let Some(note) = entry.notes.iter().find(|note| key <= i32::from(note.high_note)) else { return false };
+            ((note.record & 0xFF) as u8, Some(note))
+        }
+        record => (record, entry.notes.first()),
+    };
+    match record {
+        1 => note.is_some_and(|note| waves.get(usize::from(note.wave_archive)).is_some_and(|&count| usize::from(note.wave) < count)),
+        2 | 3 => true,
+        _ => false,
+    }
+}
+
+/// Returns the numbers of the tracks of a sequence that play a note its bank can sound, in order, every track with notes when the bank is not there.
+pub fn entry_tracks(sdat: &Sdat, blob: &[u8], start: usize, bank_id: usize) -> Vec<u8> {
+    let Some((bank, swars)) = sdat.raw_bank(bank_id) else { return crate::choices::sequence_tracks(Format::Sseq, blob, start, &|_, _| true) };
+    let bank = crate::sdat::sbnk::parse(&bank);
+    let waves: Vec<usize> = swars.iter().map(|swar| swar.as_deref().map_or(0, |data| crate::sdat::swar::parse(data).len())).collect();
+    crate::choices::sequence_tracks(Format::Sseq, blob, start, &|program, key| bank_sounds(&bank, &waves, program, key))
+}
+
 /// Returns the masks of the tracks the game mutes on a sequence, empty when its code does not tie any to it.
 pub fn sequence_mixes(sdat: &Sdat, sid: usize) -> &[u16] {
     let mixes = sdat.program.as_ref().and_then(|program| u32::try_from(sid).ok().and_then(|q| program.mixes.sequences.get(&q)));
