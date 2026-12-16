@@ -383,7 +383,8 @@ class ChannelPanel(QFrame):
     def _rebuild(self):
         """Replaces the cells by empty ones for the channels known before the sound plays: the voices, or the tracks."""
         for cell in self._cells:
-            cell.setParent(None)
+            cell.hide()
+            self.grid.removeWidget(cell)
             cell.deleteLater()
         self._cells = []
         self._add(range(self._voices) if self._unit == 'voices' else self._tracks or [])
