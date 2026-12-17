@@ -2275,32 +2275,34 @@ class MainWindow(QMainWindow):
         if fsound is not None:
             rate = self.settings['rate']
             variant = fvariant or 0
-            self._play_sdfd(fsk, farch, fsound.name, lambda a, ch, s=fsound: render_sdfd_one(a, s, rate, variant=variant, channels=ch))
+            self._play_sdfd(
+                fsk, farch, fsound.name, lambda a, ch, cancel, s=fsound: render_sdfd_one(a, s, rate, variant=variant, channels=ch, cancel=cancel)
+            )
             return
         barch, bsk, bentry = self._current_sbin_entry()
         if bentry is not None:
-            self._play_sdfd(bsk, barch, bentry.name, lambda a, ch, f=bentry.file, k=bentry.index: render_sbin_one(a, f, k, channels=ch))
+            self._play_sdfd(bsk, barch, bentry.name, lambda a, ch, cancel, f=bentry.file, k=bentry.index: render_sbin_one(a, f, k, channels=ch))
             return
         it = self.tree.currentItem()
         if it is not None and it.data(0, ROLE_KIND) == 'swav':
             war, index = it.data(0, ROLE_INDEX), it.data(0, ROLE_LAYER)
             sk = self._sdat_key_for(it)
-            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_sdat_wave(a, war, index, channels=ch))
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch, cancel: render_sdat_wave(a, war, index, channels=ch))
             return
         if it is not None and it.data(0, ROLE_KIND) == 'dsmp':
             key, index = it.data(0, ROLE_ARC), it.data(0, ROLE_LAYER)
             sk = self._sdat_key_for(it)
-            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_dse_wave(a, key, index, channels=ch))
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch, cancel: render_dse_wave(a, key, index, channels=ch))
             return
         if it is not None and it.data(0, ROLE_KIND) == 'cwav':
             war, index = it.data(0, ROLE_INDEX), it.data(0, ROLE_LAYER)
             sk = self._sdat_key_for(it)
-            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_ctr_wave(a, war, index, channels=ch))
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch, cancel: render_ctr_wave(a, war, index, channels=ch))
             return
         if it is not None and it.data(0, ROLE_KIND) == 'sfsmp':
             block, offset = it.data(0, ROLE_INDEX), it.data(0, ROLE_LAYER)
             sk = self._sdat_key_for(it)
-            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_sdfd_sample(a, block, offset, channels=ch))
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch, cancel: render_sdfd_sample(a, block, offset, channels=ch))
             return
         if it is not None and it.data(0, ROLE_KIND) == 'sfinst':
             offset = it.data(0, ROLE_LAYER)
@@ -2309,7 +2311,7 @@ class MainWindow(QMainWindow):
                 return
             block = it.data(0, ROLE_INDEX)
             sk = self._sdat_key_for(it)
-            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch: render_sdfd_sample(a, block, offset, channels=ch))
+            self._play_sdfd(sk, self._sdats[sk][1], it.text(0), lambda a, ch, cancel: render_sdfd_sample(a, block, offset, channels=ch))
             return
         ssdat, ssk, stream_id, sname = self._current_stream()
         if stream_id is not None:
@@ -2352,7 +2354,7 @@ class MainWindow(QMainWindow):
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(name)
-        self._start_preview(key, lambda ch: render_strm_one(sdat, stream_id, name, channels=ch))
+        self._start_preview(key, lambda ch, cancel: render_strm_one(sdat, stream_id, name, channels=ch))
 
     def _play_ctr(self, archive, sk, sound):
         """Plays a 3DS CSAR sound from the cache, as a live sequence preview or as a one-shot render."""
@@ -2392,7 +2394,7 @@ class MainWindow(QMainWindow):
         label = sound.name if layer is None else f'{sound.name} {layer_label(archive, sound, layer)}'
         self._show_render_progress(label)
         rate = self.settings['rate']
-        self._start_preview(key, lambda ch: render_ctr_one(archive, sound, rate, layer=layer, channels=ch))
+        self._start_preview(key, lambda ch, cancel: render_ctr_one(archive, sound, rate, layer=layer, channels=ch, cancel=cancel))
 
     def _play_ctr_live(self, archive, key, sound):
         """Starts the live preview of a 3DS sequence."""
@@ -2431,7 +2433,7 @@ class MainWindow(QMainWindow):
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(name)
-        self._start_preview(key, lambda ch: render(archive, ch))
+        self._start_preview(key, lambda ch, cancel: render(archive, ch, cancel))
 
     def _play_dse(self, archive, sk, entry):
         """Plays a DSE sound from the cache, as a live sequence preview or as a one-shot decode."""
@@ -2455,7 +2457,7 @@ class MainWindow(QMainWindow):
         self._cancel_preview()
         audio.unload()
         self._show_render_progress(entry.name)
-        self._start_preview(key, lambda ch: render_dse_one(archive, entry, DSE_RATE, channels=ch))
+        self._start_preview(key, lambda ch, cancel: render_dse_one(archive, entry, DSE_RATE, channels=ch))
 
     def _play_dse_live(self, archive, key, entry):
         """Starts the live preview of a DSE sequence."""
@@ -2513,10 +2515,10 @@ class MainWindow(QMainWindow):
         self._start_live(worker, self._music_meta, key, self.settings['rate'])
 
     def _start_preview(self, key, render):
-        """Starts rendering a sound whole for the preview, render taking the channel view the panel shows."""
+        """Starts rendering a sound whole for the preview, render taking the channel view the panel shows and the stop flag."""
         view = self._render_channels()
         self._preview_view = view
-        worker = PreviewWorker(key, lambda: render(view))
+        worker = PreviewWorker(key, lambda token: render(view, token))
         worker.done.connect(self._ctr_preview_done)
         worker.failed.connect(self._preview_failed)
         self._preview_worker = worker
@@ -2653,7 +2655,7 @@ class MainWindow(QMainWindow):
         if key is None or found is None or self.player.loaded_key != key or self._mixes.get(key) == view:
             return
         render = found[2]
-        worker = PreviewWorker(key, lambda: (view, render(view)))
+        worker = PreviewWorker(key, lambda token: (view, render(view)))
         worker.done.connect(self._remix_done)
         worker.failed.connect(self._remix_done)
         self._remix_worker = worker

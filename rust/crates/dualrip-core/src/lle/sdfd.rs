@@ -5,6 +5,7 @@ use super::decode::{decode_table, Insn, Kind, Mode};
 use super::driver::{arm7_memory, Hw, Mem, Watch, BUDGET, RET, STACK_TOP};
 use super::locate::Code;
 use super::mixer::{Voice, Waves};
+use crate::cancel::Cancel;
 use crate::channels::{Channels, Owner, Recorded};
 use crate::period::{digest, loop_end};
 use crate::sdat::cprims::ARM7_CLOCK;
@@ -400,12 +401,16 @@ impl SdfdDriver {
         Ok(false)
     }
 
-    /// Plays the sound to its end, or through its longest loop, and mixes the hardware channels at rate, tapped and muted by the view when given.
-    pub fn render(self, rate: f64, view: Option<Channels>) -> CpuResult<Rendered> {
+    /// Plays the sound to its end, or through its longest loop, and mixes the hardware channels at rate, tapped and muted by the view when given, or returns None when cancelled.
+    pub fn render(self, rate: f64, view: Option<Channels>, cancel: Option<&Cancel>) -> CpuResult<Option<Rendered>> {
         let mut render = SdfdRender::new(self, rate);
         render.channels = view;
-        while !render.step()? {}
-        Ok(render.finish())
+        while !render.step()? {
+            if cancel.is_some_and(Cancel::is_set) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(render.finish()))
     }
 }
 

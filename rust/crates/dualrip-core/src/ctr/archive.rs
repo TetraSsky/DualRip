@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::cancel::Cancel;
 use crate::channels::{file_channels, is_muted, recording_step, Channels, Recorded, Unit};
 use crate::choices::{choices, Choices, Forced, Format};
 use crate::ctr::arcfile::{self, Member};
@@ -95,11 +96,18 @@ pub struct Folder {
     pub sounds: Vec<Sound>,
 }
 
+/// Located program of a game and whether its sound library can be driven.
+pub struct Driver {
+    /// Whether the sound library entry points were found.
+    pub addresses: bool,
+    pub program: Mutex<crate::lle3ds::CtrProgram>,
+}
+
 /// The game's own sound library of a 3DS image, located on first use.
 pub struct DriverSource {
     path: PathBuf,
     keys: Option<Boot9>,
-    program: OnceLock<Option<Mutex<crate::lle3ds::CtrProgram>>>,
+    program: OnceLock<Option<Driver>>,
 }
 
 impl DriverSource {
@@ -109,8 +117,13 @@ impl DriverSource {
     }
 
     /// Returns the located program, locating it on the first call.
-    pub fn get(&self) -> Option<&Mutex<crate::lle3ds::CtrProgram>> {
-        self.program.get_or_init(|| crate::lle3ds::CtrProgram::from_rom(&self.path, self.keys.as_ref()).map(Mutex::new)).as_ref()
+    pub fn get(&self) -> Option<&Driver> {
+        self.program
+            .get_or_init(|| {
+                crate::lle3ds::CtrProgram::from_rom(&self.path, self.keys.as_ref())
+                    .map(|program| Driver { addresses: program.addresses.is_some(), program: Mutex::new(program) })
+            })
+            .as_ref()
     }
 }
 
@@ -805,7 +818,7 @@ impl CtrArchive {
         match driver.program.get() {
             None => true,
             Some(None) => false,
-            Some(Some(program)) => program.lock().unwrap().addresses.is_some(),
+            Some(Some(driver)) => driver.addresses,
         }
     }
 
@@ -831,18 +844,21 @@ impl CtrArchive {
     }
 
     /// Returns the sequence rendered by the game's own driver, or None to let the engine render it.
-    fn render_lle(&mut self, sound: &Sound, forced: &[Forced]) -> Option<Rendered> {
-        self.driver.as_ref()?.get()?.lock().unwrap().addresses.as_ref()?;
-        self.learn_driver(sound);
+    fn render_lle(&mut self, sound: &Sound, forced: &[Forced], cancel: Option<&Cancel>) -> Result<Option<Rendered>, Error> {
+        let addresses = self.driver.as_ref().and_then(|driver| driver.get()).is_some_and(|driver| driver.addresses);
+        if !addresses {
+            return Ok(None);
+        }
+        self.learn_driver(sound, cancel)?;
         // the driver's voices take no known track, so its view is by voice
         let view = self.view.as_ref().map(|v| Channels::recording(Unit::Voices, v.muted.clone(), recording_step(crate::lle3ds::RATE)));
-        self.render_lle_for(sound, Learn::Play, forced, view)
+        self.render_lle_for(sound, Learn::Play, forced, view, cancel)
     }
 
     /// Plays the sound asked for, then the archive's other sequences in index order, to learn the driver's timing.
-    fn learn_driver(&mut self, first: &Sound) {
+    fn learn_driver(&mut self, first: &Sound, cancel: Option<&Cancel>) -> Result<(), Error> {
         if self.learnt {
-            return;
+            return Ok(());
         }
         self.learnt = true;
         let mut seqs: Vec<Sound> = self.folders.iter().flat_map(|f| f.sounds.iter()).filter(|s| s.kind_label() == "seq").cloned().collect();
@@ -854,34 +870,55 @@ impl CtrArchive {
         // a first round leaves each sequence at its first note that gets no voice, a second plays them to their end
         for learn in [Learn::Glance, Learn::Full] {
             for sound in &seqs {
+                if cancel.is_some_and(Cancel::is_set) {
+                    // the next render learns again from the first sequence
+                    self.learnt = false;
+                    return Err(Error::Cancelled);
+                }
                 match self.driver.as_ref().and_then(|driver| driver.get()) {
-                    None => return,
-                    Some(program) if program.lock().unwrap().knows_driver() => return,
+                    None => return Ok(()),
+                    Some(driver) if driver.program.lock().unwrap().knows_driver() => return Ok(()),
                     Some(_) => {}
                 }
-                let _ = self.render_lle_for(sound, learn, &[], None);
+                if let Err(error) = self.render_lle_for(sound, learn, &[], None, cancel) {
+                    self.learnt = false;
+                    return Err(error);
+                }
             }
         }
+        Ok(())
     }
 
     /// Renders one sequence with the game's own driver, or None when the driver cannot render it.
-    fn render_lle_for(&mut self, sound: &Sound, learn: Learn, forced: &[Forced], view: Option<Channels>) -> Option<Rendered> {
-        let csar = self.csar.clone()?;
+    fn render_lle_for(
+        &mut self,
+        sound: &Sound,
+        learn: Learn,
+        forced: &[Forced],
+        view: Option<Channels>,
+        cancel: Option<&Cancel>,
+    ) -> Result<Option<Rendered>, Error> {
+        let Some(csar) = self.csar.clone() else { return Ok(None) };
         if self.files.is_none() {
             self.files = Some(crate::lle3ds::SoundFiles::new(&self.groups));
         }
         let label = self.ctx.as_ref().and_then(|ctx| ctx.prefer_group.clone());
         // ambiguous or missing file, the engine decides which
-        let (groups, files) = self.files.as_ref()?.plan(&csar, &self.variants, label.as_deref(), sound.file_id, &sound.bank_ids)?;
-        let driver = self.driver.clone()?;
-        let program = driver.get()?;
-        let mut program = program.lock().unwrap();
-        let ((pcm, marks, _looped), taps) =
-            program.render(sound.index as u32, csar.data(), &groups, &files, 2.0, learn, forced.to_vec(), view).ok()?;
+        let plan = self.files.as_ref().and_then(|files| files.plan(&csar, &self.variants, label.as_deref(), sound.file_id, &sound.bank_ids));
+        let Some((groups, files)) = plan else { return Ok(None) };
+        let Some(driver) = self.driver.clone() else { return Ok(None) };
+        let Some(program) = driver.get() else { return Ok(None) };
+        let mut program = program.program.lock().unwrap();
+        let rendered = match program.render(sound.index as u32, csar.data(), &groups, &files, 2.0, learn, forced.to_vec(), view, cancel) {
+            Ok(Some(rendered)) => rendered,
+            Ok(None) => return Err(Error::Cancelled),
+            Err(_) => return Ok(None),
+        };
+        let ((pcm, marks, _looped), taps) = rendered;
         let left: Vec<i16> = pcm.iter().step_by(2).copied().collect();
         let right: Vec<i16> = pcm.iter().skip(1).step_by(2).copied().collect();
         let loop_points = marks.map(|(start, end)| (start as u32, end as u32));
-        Some(Rendered { native_rate: crate::lle3ds::RATE, channels: vec![left, right], loop_points, taps })
+        Ok(Some(Rendered { native_rate: crate::lle3ds::RATE, channels: vec![left, right], loop_points, taps }))
     }
 
     /// Renders one sequence with the engine, recording its empty body and note counts in stats.
@@ -892,6 +929,7 @@ impl CtrArchive {
         stats: &mut RenderStats,
         count_unapplied: bool,
         forced: &[Forced],
+        cancel: Option<&Cancel>,
     ) -> Result<Rendered, Error> {
         let ctx = self.ctx.as_ref().ok_or(Error::Truncated)?;
         let blob = parse_cseq(ctx.file_bytes(sound.file_id, "seq")?)?.blob;
@@ -909,7 +947,9 @@ impl CtrArchive {
             i32::from(sound.volume.unwrap_or(127)),
             forced.to_vec(),
             self.view.as_ref().map(|v| Channels::recording(v.unit, v.muted.clone(), recording_step(rate as u32))),
+            cancel,
         );
+        let Some(rendered) = rendered else { return Err(Error::Cancelled) };
         if let Some(error) = bank.error.lock().unwrap().take() {
             return Err(error);
         }
@@ -925,7 +965,17 @@ impl CtrArchive {
     }
 
     /// Returns the channels, native rate and loop points of one sound rendered at rate, with the render's counts in stats.
-    pub fn render(&mut self, sound: &Sound, rate: f64, layer: Option<usize>, stats: &mut RenderStats) -> Result<Rendered, Error> {
+    pub fn render(
+        &mut self,
+        sound: &Sound,
+        rate: f64,
+        layer: Option<usize>,
+        stats: &mut RenderStats,
+        cancel: Option<&Cancel>,
+    ) -> Result<Rendered, Error> {
+        if cancel.is_some_and(Cancel::is_set) {
+            return Err(Error::Cancelled);
+        }
         match sound.kind_label() {
             "strm" => {
                 let data = self.stream_bytes(sound)?;
@@ -980,14 +1030,14 @@ impl CtrArchive {
             "seq" => {
                 // a variant forces the values of the sequence's random choices
                 let forced = layer.map(|k| self.sequence_choices(sound).forced(k)).unwrap_or_default();
-                if let Some(rendered) = self.render_lle(sound, &forced) {
+                if let Some(rendered) = self.render_lle(sound, &forced, cancel)? {
                     // a silent driver render takes its note counts from the engine
                     if rendered.channels.iter().all(|channel| channel.iter().all(|&value| value == 0)) {
-                        self.render_engine(sound, rate, stats, false, &forced)?;
+                        self.render_engine(sound, rate, stats, false, &forced, cancel)?;
                     }
                     return Ok(rendered);
                 }
-                self.render_engine(sound, rate, stats, true, &forced)
+                self.render_engine(sound, rate, stats, true, &forced, cancel)
             }
             _ => {
                 let ctx = self.ctx.as_ref().ok_or(Error::Truncated)?;

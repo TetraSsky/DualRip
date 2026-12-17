@@ -1,6 +1,7 @@
 //! Crate root: declares the sound format and engine modules.
 
 pub mod bankmap;
+pub mod cancel;
 pub mod channels;
 pub mod choices;
 pub mod convert;

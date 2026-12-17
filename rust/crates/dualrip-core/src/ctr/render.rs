@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::cancel::Cancel;
 use crate::channels::{Channels, Recorded};
 use crate::choices::Forced;
 use crate::ctr::cprims::{CS_NONE, CS_RELEASE, DRIVER_HZ};
@@ -189,7 +190,7 @@ fn clip(value: f64) -> i16 {
     value.max(-32768.0).min(32767.0) as i16
 }
 
-/// Renders one sequence entry to stereo i16 at the given rate, with loop marks.
+/// Renders one sequence entry to stereo i16 at the given rate, with loop marks, or None when cancelled.
 #[allow(clippy::too_many_arguments)]
 pub fn render_entry(
     blob: Vec<u8>,
@@ -202,11 +203,15 @@ pub fn render_entry(
     base_vol: i32,
     forced: Vec<Forced>,
     view: Option<Channels>,
-) -> Rendered {
+    cancel: Option<&Cancel>,
+) -> Option<Rendered> {
     let mut live = LiveRenderer::with_forced(blob, bank, start_offset, rate, channel_prio, hold_seconds, loop_passes, base_vol, forced);
     live.ply.channels = view;
     let mut interleaved: Vec<i16> = Vec::new();
     while !live.finished {
+        if cancel.is_some_and(Cancel::is_set) {
+            return None;
+        }
         if let Some(block) = live.step(true) {
             interleaved.extend_from_slice(&block);
         }
@@ -214,7 +219,14 @@ pub fn render_entry(
     let left: Vec<i16> = interleaved.iter().step_by(2).copied().collect();
     let right: Vec<i16> = interleaved.iter().skip(1).step_by(2).copied().collect();
     let taps = live.ply.channels.as_mut().and_then(Channels::recorded);
-    Rendered { left, right, loop_marks: live.loop_marks(), looped: live.loop_detected(), unapplied: std::mem::take(&mut live.ply.unapplied), taps }
+    Some(Rendered {
+        left,
+        right,
+        loop_marks: live.loop_marks(),
+        looped: live.loop_detected(),
+        unapplied: std::mem::take(&mut live.ply.unapplied),
+        taps,
+    })
 }
 
 #[cfg(test)]
@@ -263,7 +275,7 @@ mod tests {
 
     #[test]
     fn a_single_note_renders_the_reference_pcm() {
-        let rendered = render_entry(note_blob(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new(), None);
+        let rendered = render_entry(note_blob(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new(), None, None).expect("render");
         assert_eq!(rendered.left.len(), 16021);
         assert!(rendered.loop_marks.is_none());
         let mut bytes = Vec::with_capacity(rendered.left.len() * 4);
@@ -311,7 +323,7 @@ mod tests {
     #[test]
     fn live_blocks_concatenate_to_render_entry() {
         for blob in [note_blob(), loop_blob()] {
-            let rendered = render_entry(blob.clone(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new(), None);
+            let rendered = render_entry(blob.clone(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new(), None, None).expect("render");
             let mut renderer = live(blob);
             let samples = drain(&mut renderer);
             assert_eq!(left_of(&samples), rendered.left);
@@ -322,10 +334,18 @@ mod tests {
 
     #[test]
     fn live_marks_match_render_entry() {
-        let rendered = render_entry(loop_blob(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new(), None);
+        let rendered = render_entry(loop_blob(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new(), None, None).expect("render");
         let mut renderer = live(loop_blob());
         drain(&mut renderer);
         assert_eq!(renderer.loop_marks(), rendered.loop_marks);
+    }
+
+    #[test]
+    fn a_cancelled_render_stops_without_a_result() {
+        let cancel = Cancel::new();
+        cancel.set();
+        let rendered = render_entry(note_blob(), Arc::new(FakeBank), 0, 32728.0, 64, 2.0, 2, 127, Vec::new(), None, Some(&cancel));
+        assert!(rendered.is_none());
     }
 
     #[test]
@@ -402,7 +422,7 @@ mod tests {
                 let volume = i32::from(sound.volume.unwrap_or(127));
                 let start = sound.start_offset as usize;
                 let bank = |archive: &crate::ctr::archive::CtrArchive| Arc::new(archive.sequence_lookup(sound).expect("bank"));
-                let whole = render_entry(blob.clone(), bank(&archive), start, rate, prio, 2.0, 2, volume, Vec::new(), None);
+                let whole = render_entry(blob.clone(), bank(&archive), start, rate, prio, 2.0, 2, volume, Vec::new(), None, None).expect("render");
                 let mut interleaved = Vec::with_capacity(2 * whole.left.len());
                 for (l, r) in whole.left.iter().zip(&whole.right) {
                     interleaved.push(*l);

@@ -207,7 +207,14 @@ impl SdfdArchive {
     }
 
     /// Renders one variant of a sound at a rate with the game's driver, tapped and muted by the view when given.
-    pub fn render(&self, index: usize, variant: usize, rate: f64, view: Option<Channels>) -> Result<Rendered, Error> {
+    pub fn render(
+        &self,
+        index: usize,
+        variant: usize,
+        rate: f64,
+        view: Option<Channels>,
+        cancel: Option<&crate::cancel::Cancel>,
+    ) -> Result<Rendered, Error> {
         let sound = self.sound(index).ok_or(Error::Truncated)?;
         let chosen = sound
             .variants
@@ -220,7 +227,7 @@ impl SdfdArchive {
             driver.set_branch(chosen.branch).map_err(text)?;
         }
         driver.play(sound.block, sound.id).map_err(text)?;
-        driver.render(rate, view).map_err(text)
+        driver.render(rate, view, cancel).map_err(text)?.ok_or(Error::Cancelled)
     }
 
     /// Returns every sample a block stores, in storage order, each with the banks of the block whose instruments play it.

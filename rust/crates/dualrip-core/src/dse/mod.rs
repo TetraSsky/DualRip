@@ -52,6 +52,7 @@ pub enum Error {
     },
     /// A failure with its final text, such as a file that cannot be read.
     Text(String),
+    Cancelled,
 }
 
 impl std::fmt::Display for Error {
@@ -75,6 +76,7 @@ impl std::fmt::Display for Error {
             }
             Error::MissingFile { file, what } => write!(f, "file {file} ({what}) not found anywhere"),
             Error::Text(text) => f.write_str(text),
+            Error::Cancelled => f.write_str("cancelled"),
         }
     }
 }
