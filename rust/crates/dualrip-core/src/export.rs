@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::bankmap::{empty_reason, game_program_variable, BankResolver, Target};
+use crate::cancel::Cancel;
 use crate::channels::{file_channels, recording_step, Channels, Recorded, Unit};
 use crate::choices::{choices, Forced, Format};
 use crate::convert::{convert, AudioFormat};
@@ -957,7 +958,14 @@ fn ctr_empty_reason(sound: &CtrSound, stats: &RenderStats) -> &'static str {
 }
 
 /// Returns the render of one CSAR sound, or of one stereo layer of a multi-channel stream.
-pub fn render_ctr_one(archive: &mut CtrArchive, sound: &CtrSound, rate: f64, keep_audio: bool, layer: Option<usize>) -> (RenderResult, Option<Pcm>) {
+pub fn render_ctr_one(
+    archive: &mut CtrArchive,
+    sound: &CtrSound,
+    rate: f64,
+    keep_audio: bool,
+    layer: Option<usize>,
+    cancel: Option<&Cancel>,
+) -> (RenderResult, Option<Pcm>) {
     if sound.volume == Some(0) && matches!(sound.kind, "sequence" | "wave") {
         // the sound's volume adds the floor of the volume table to every voice, whatever the sequence sets
         let res = RenderResult { bank_label: sound.kind_label().to_string(), ..RenderResult::bare(sound.index, &sound.name, "empty") };
@@ -966,8 +974,11 @@ pub fn render_ctr_one(archive: &mut CtrArchive, sound: &CtrSound, rate: f64, kee
         return (RenderResult { reason: "entry volume zero".to_string(), ..res }, Some(pcm));
     }
     let mut stats = RenderStats::default();
-    let mut rendered = match archive.render(sound, rate, layer, &mut stats) {
+    let mut rendered = match archive.render(sound, rate, layer, &mut stats, cancel) {
         Ok(rendered) => rendered,
+        Err(crate::dse::Error::Cancelled) => {
+            return (RenderResult::bare(sound.index, &sound.name, "cancelled"), None);
+        }
         Err(error) => return (RenderResult::error(sound.index, &sound.name, String::new(), error.to_string()), None),
     };
     let taps = rendered.taps.take();
@@ -1293,7 +1304,7 @@ pub fn rip_ctr_folder(
         let kind = sound.kind_label();
         let bank = sound.bank_cell();
         let volume = sound.volume.map(i32::from);
-        let (res, pcm) = render_ctr_one(archive, sound, rate, false, None);
+        let (res, pcm) = render_ctr_one(archive, sound, rate, false, None, None);
         let mut files = 0usize;
         let choices = if kind == "seq" { layer_count(archive, sound) } else { 1 };
         if choices > 1 && res.status != "error" {
@@ -1301,7 +1312,7 @@ pub fn rip_ctr_folder(
             let picked = archive.sequence_choices(sound);
             let mut found: Vec<(Vec<usize>, RenderResult, Option<Pcm>)> = Vec::new();
             for k in wanted_layers(choices, layers, sound.index) {
-                let (variant_res, variant_pcm) = render_ctr_one(archive, sound, rate, false, Some(k));
+                let (variant_res, variant_pcm) = render_ctr_one(archive, sound, rate, false, Some(k), None);
                 let samples = variant_pcm.as_ref().map(Pcm::interleaved);
                 match found.iter_mut().find(|(_, _, pcm)| samples.is_some() && pcm.as_ref().map(Pcm::interleaved) == samples) {
                     Some((same, _, _)) => same.push(k),
@@ -1326,7 +1337,7 @@ pub fn rip_ctr_folder(
             let previous = archive.prefer_group().unwrap_or_default();
             for label in labels {
                 archive.set_prefer_group(&label);
-                let (sub, sub_pcm) = render_ctr_one(archive, sound, rate, false, None);
+                let (sub, sub_pcm) = render_ctr_one(archive, sound, rate, false, None, None);
                 let Some(sub_pcm) = sub_pcm.filter(|_| sub.status == "ok" || sub.status == "loop") else { continue };
                 let file = format!("{}__{}.wav", sanitize(&sound.name), sanitize(&label));
                 batch.write(&file, &ctr_archive::encode(&sub_pcm))?;
@@ -1343,7 +1354,7 @@ pub fn rip_ctr_folder(
             if matches!(kind, "req" | "evt") && total_layers > 1 {
                 // each draw of a request and each variant of an event is its own file
                 for k in wanted_layers(total_layers, layers, sound.index) {
-                    let (variant_res, variant_pcm) = render_ctr_one(archive, sound, rate, false, Some(k));
+                    let (variant_res, variant_pcm) = render_ctr_one(archive, sound, rate, false, Some(k), None);
                     // a variant of an event is v, a draw of a request is d
                     let tag = format!("{}{k}", if kind == "evt" { "v" } else { "d" });
                     if let Some(variant_pcm) = variant_pcm.filter(|_| variant_res.status == "ok" || variant_res.status == "loop") {
@@ -1368,7 +1379,7 @@ pub fn rip_ctr_folder(
                 }
                 if stream_mode == StreamMode::Multiple || stream_mode == StreamMode::Both {
                     for k in wanted_layers(total_layers, layers, sound.index) {
-                        let (layer_res, layer_pcm) = render_ctr_one(archive, sound, rate, false, Some(k));
+                        let (layer_res, layer_pcm) = render_ctr_one(archive, sound, rate, false, Some(k), None);
                         if let Some(layer_pcm) = layer_pcm {
                             let file = format!("{}_c{}-{}.wav", sanitize(&sound.name), 2 * k, 2 * k + 1);
                             batch.write(&file, &ctr_archive::encode(&layer_pcm))?;
@@ -1457,11 +1468,13 @@ pub fn render_sdfd_one(
     rate: f64,
     keep_audio: bool,
     view: Option<Channels>,
+    cancel: Option<&Cancel>,
 ) -> (RenderResult, Option<Pcm>) {
     let name = sound.name();
     let view = view.map(|v| Channels::recording(Unit::Voices, v.muted, recording_step(rate as u32)));
-    let rendered = match archive.render(sound.index, variant, rate, view) {
+    let rendered = match archive.render(sound.index, variant, rate, view, cancel) {
         Ok(rendered) => rendered,
+        Err(crate::dse::Error::Cancelled) => return (RenderResult::bare(sound.index, &name, "cancelled"), None),
         Err(error) => return (RenderResult::error(sound.index, &name, sound.kind.to_string(), error.to_string()), None),
     };
     let loop_marks = rendered.loop_points.map(|(start, end)| (i64::from(start), i64::from(end)));
@@ -1526,7 +1539,7 @@ pub fn rip_sdfd_folder(
         };
         let mut last = None;
         for k in wanted {
-            let (res, pcm) = render_sdfd_one(archive, sound, k, rate, false, None);
+            let (res, pcm) = render_sdfd_one(archive, sound, k, rate, false, None, None);
             let file = if count > 1 { format!("{}_v{k}", sanitize(&sound.name())) } else { sanitize(&sound.name()) };
             if let (true, Some(pcm)) = (res.status == "ok" || res.status == "loop", pcm) {
                 batch.write(&format!("{file}.wav"), &wav::encode(&pcm.interleaved(), 2, pcm.rate, wav_loops(pcm.loop_marks)))?;
@@ -2333,7 +2346,7 @@ mod dump {
         let mut sounds = archive.sounds.clone();
         sounds.sort_by_key(|sound| sound.index);
         for sound in &sounds {
-            let (res, _) = render_ctr_one(archive, sound, rate, false, None);
+            let (res, _) = render_ctr_one(archive, sound, rate, false, None, None);
             line(out, "ctr", &res);
         }
     }

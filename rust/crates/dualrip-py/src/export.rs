@@ -21,6 +21,28 @@ use crate::sdat::{BankResolver, SdatFile, SeqArc, SeqEntry};
 use crate::sdfd::{SdfdArchive, SdfdSound};
 use crate::stereo_array;
 
+/// Stop flag shared with a render in progress.
+#[pyclass(module = "dualrip._core", frozen)]
+pub struct CancelToken {
+    flag: std::sync::Arc<dualrip_core::cancel::Cancel>,
+}
+
+#[pymethods]
+impl CancelToken {
+    #[new]
+    fn new() -> CancelToken {
+        CancelToken { flag: std::sync::Arc::new(dualrip_core::cancel::Cancel::new()) }
+    }
+
+    fn cancel(&self) {
+        self.flag.set();
+    }
+
+    fn is_set(&self) -> bool {
+        self.flag.is_set()
+    }
+}
+
 /// Outcome of one rendered sound, with its audio when kept.
 #[pyclass(module = "dualrip._core", get_all, set_all)]
 pub struct RenderResult {
@@ -255,7 +277,8 @@ fn render_strm_one(
 
 /// Renders one 3DS sound, or one stereo layer of a multi-channel stream.
 #[pyfunction]
-#[pyo3(signature = (archive, sound, rate, keep_audio=true, layer=None, channels=None))]
+#[pyo3(signature = (archive, sound, rate, keep_audio=true, layer=None, channels=None, cancel=None))]
+#[allow(clippy::too_many_arguments)]
 fn render_ctr_one(
     py: Python<'_>,
     archive: &CtrArchive,
@@ -264,10 +287,12 @@ fn render_ctr_one(
     keep_audio: bool,
     layer: Option<usize>,
     channels: Option<(String, Vec<bool>)>,
+    cancel: Option<&CancelToken>,
 ) -> PyResult<RenderResult> {
+    let flag = cancel.map(|token| token.flag.clone());
     let (res, _pcm) = archive.with_render(py, |inner| {
         inner.view = channels.map(|(unit, muted)| Channels::new(Unit::parse(&unit), muted));
-        let found = export::render_ctr_one(inner, &sound.inner, rate, keep_audio, layer);
+        let found = export::render_ctr_one(inner, &sound.inner, rate, keep_audio, layer, flag.as_deref());
         inner.view = None;
         found
     });
@@ -292,7 +317,7 @@ fn render_dse_one(
 
 /// Renders one variant of an SDFD sound with the ROM's own driver.
 #[pyfunction]
-#[pyo3(signature = (archive, sound, rate, variant=0, keep_audio=true, channels=None))]
+#[pyo3(signature = (archive, sound, rate, variant=0, keep_audio=true, channels=None, cancel=None))]
 #[allow(clippy::too_many_arguments)]
 fn render_sdfd_one(
     py: Python<'_>,
@@ -302,9 +327,11 @@ fn render_sdfd_one(
     variant: usize,
     keep_audio: bool,
     channels: Option<(String, Vec<bool>)>,
+    cancel: Option<&CancelToken>,
 ) -> PyResult<RenderResult> {
     let view = channels.map(|(unit, muted)| Channels::new(Unit::parse(&unit), muted));
-    let (res, _pcm) = py.detach(|| export::render_sdfd_one(&archive.inner, sound.sound(), variant, rate, keep_audio, view));
+    let flag = cancel.map(|token| token.flag.clone());
+    let (res, _pcm) = py.detach(|| export::render_sdfd_one(&archive.inner, sound.sound(), variant, rate, keep_audio, view, flag.as_deref()));
     result(py, res)
 }
 
@@ -739,6 +766,7 @@ fn write_sound(path: PathBuf, audio: Vec<[i16; 2]>, rate: u32, loop_start: Optio
 
 /// Registers the export classes and functions on the module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<CancelToken>()?;
     m.add_class::<RenderResult>()?;
     m.add_class::<StoredWave>()?;
     m.add_function(wrap_pyfunction!(sdat_waves, m)?)?;

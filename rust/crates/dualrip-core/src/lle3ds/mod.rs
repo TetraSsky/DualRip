@@ -66,7 +66,7 @@ impl CtrProgram {
         self.learned.tick_field.is_some() && self.learned.release_field.is_some() && self.learned.lfo_fields.is_some()
     }
 
-    /// Returns one sequence rendered to its end as interleaved stereo at RATE, with its loop marks.
+    /// Returns one sequence rendered to its end as interleaved stereo at RATE, with its loop marks, or None when cancelled.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -78,17 +78,21 @@ impl CtrProgram {
         learn: Learn,
         forced: Vec<crate::choices::Forced>,
         view: Option<crate::channels::Channels>,
-    ) -> Result<(Rendered, Option<crate::channels::Recorded>), String> {
+        cancel: Option<&crate::cancel::Cancel>,
+    ) -> Result<Option<(Rendered, Option<crate::channels::Recorded>)>, String> {
         let mut r = CtrLleRenderer::new(self, sound_index, archive, groups, files, hold_seconds, learn, forced, view)?;
         let mut pcm = Vec::new();
         while !r.finished {
+            if cancel.is_some_and(crate::cancel::Cancel::is_set) {
+                return Ok(None);
+            }
             if let Some(block) = r.step(true)? {
                 pcm.extend_from_slice(&block);
             }
         }
         self.learned = r.learned();
         let recorded = r.recorded();
-        Ok(((pcm, r.loop_marks(), r.loop_detected()), recorded))
+        Ok(Some(((pcm, r.loop_marks(), r.loop_detected()), recorded)))
     }
 }
 

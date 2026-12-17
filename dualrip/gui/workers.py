@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, Signal
 from .._core import (
     CTR_KIND_LABEL as KIND_LABEL,
     DSE_KIND_LABEL,
+    CancelToken,
     CtrRenderer,
     DseRenderer,
     RenderResult,
@@ -366,19 +367,21 @@ class PreviewWorker(_ThreadWorker):
     failed = Signal(object, str)
 
     def __init__(self, key, render, parent=None):
-        """Stores the request: render takes no argument and returns the result."""
+        """Stores the request: render takes the stop flag and returns the result."""
         super().__init__(parent)
         self._key = key
         self._render = render
         self._cancel = threading.Event()
+        self._token = CancelToken()
 
     def cancel(self):
         self._cancel.set()
+        self._token.cancel()
 
     def _run(self):
         """Renders and emits done, or failed on error, unless cancelled."""
         try:
-            res = self._render()
+            res = self._render(self._token)
         except Exception as exc:
             self._emit(self.failed, self._key, str(exc))
             return
